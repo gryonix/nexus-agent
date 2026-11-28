@@ -4082,6 +4082,8 @@ message NotifySettings {
   repeated string quiet_keys = 14;
   // The phones and computers that get this server's pushes.
   repeated NotifyDevice registered = 15;
+  // Hex ChaCha20-Poly1305 key that seals widget summaries for the relay.
+  string widget_key = 16;
 }
 
 // One device that gets this server's pushes.

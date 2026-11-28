@@ -32,7 +32,7 @@ pub async fn push(config: &mut Config) {
     if !due(&steady, now, &LAST.lock().unwrap(), i64::from(minutes(config.widget_minutes)) * 60) {
         return;
     }
-    let body = body(&config.server_id, summary, now);
+    let body = body(&config.server_id, summary, now, config.widget_key_bytes());
     if notify::deliver_quiet(config, &body).await == crate::notify_send::Sent::Ok {
         *LAST.lock().unwrap() = Some((steady, now));
     }
@@ -53,12 +53,26 @@ fn steady_part(summary: &Value) -> String {
     steady.to_string()
 }
 
-fn body(server_id: &str, summary: Value, now: i64) -> Vec<u8> {
+fn body(server_id: &str, summary: Value, now: i64, key: Option<[u8; 32]>) -> Vec<u8> {
     let mut data = json!({ "kind": "gnx.widgets", "server_id": server_id, "at": now });
     if let (Some(data), Some(summary)) = (data.as_object_mut(), summary.as_object()) {
         data.extend(summary.clone());
     }
+    if let Some(sealed) = key.and_then(|key| seal(&key, server_id, data.to_string().as_bytes())) {
+        data["sealed"] = Value::String(sealed);
+    }
     json!({ "data": data }).to_string().into_bytes()
+}
+
+/// The summary as only the server's phones can open it: nonce, then ciphertext
+fn seal(key: &[u8; 32], server_id: &str, plain: &[u8]) -> Option<String> {
+    use base64::Engine;
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+    let nonce = crate::notify::random::<12>();
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let sealed = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: server_id.as_bytes() }).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode([nonce.as_slice(), &sealed].concat()))
 }
 
 /// How long the widgets reuse one CrowdSec reading
@@ -190,10 +204,45 @@ mod tests {
 
     #[test]
     fn the_event_has_no_words_and_carries_the_summary() {
-        let body: Value = serde_json::from_slice(&body("srv", json!({ "services": { "total": 2 } }), 7)).unwrap();
+        let body: Value = serde_json::from_slice(&body("srv", json!({ "services": { "total": 2 } }), 7, None)).unwrap();
         assert!(body["title"].is_null() && body["loc_key"].is_null(), "the relay sends it quietly");
         assert_eq!(body["data"]["kind"], "gnx.widgets");
         assert_eq!(body["data"]["services"]["total"], 2);
         assert_eq!(body["data"]["at"], 7);
+    }
+
+    #[test]
+    fn the_summary_is_sealed_for_the_phones_and_bound_to_the_server() {
+        use base64::Engine;
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+        let key = [9u8; 32];
+        let body: Value = serde_json::from_slice(&body("srv", json!({ "services": { "total": 2 } }), 7, Some(key))).unwrap();
+        let sealed = base64::engine::general_purpose::STANDARD.decode(body["data"]["sealed"].as_str().unwrap()).unwrap();
+        let (nonce, rest) = sealed.split_at(12);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+        let plain = cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: rest, aad: b"srv" }).unwrap();
+        let opened: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(opened["services"]["total"], 2);
+        assert_eq!(opened["server_id"], "srv");
+        assert!(opened["sealed"].is_null());
+        assert!(cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: rest, aad: b"other" }).is_err(),
+                "a blob moved to another server does not open");
+    }
+
+    /// Sealed once here; the Swift widget test opens the same bytes
+    const GOLDEN: &str = "qydxCPQIXHh2ciexuEGEIElEpFujfEeXJH9WMQPklRXRRyKY2tbrpjVLnPf/c9aMZg8zRA6Uuzd0V/oPLbqCg76onBnPjo3yJao/BLKZZXx0ym0bp4as0twmTpnipzSwskvA30srm7cESciPBxgx20I1rf4ziBo=";
+
+    #[test]
+    fn the_golden_blob_the_phones_open_still_opens_here() {
+        use base64::Engine;
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+        let sealed = base64::engine::general_purpose::STANDARD.decode(GOLDEN).unwrap();
+        let (nonce, rest) = sealed.split_at(12);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&[7u8; 32]));
+        let plain = cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: rest, aad: b"srv-golden" }).unwrap();
+        let opened: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(opened["services"]["total"], 2);
     }
 }
