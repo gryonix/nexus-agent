@@ -183,7 +183,7 @@ pub async fn refresh_guard() -> Result<bool, String> {
         std::fs::write(&wrapper, fresh).map_err(|err| format!("could not write {}: {err}", wrapper.display()))?;
     }
     let guard = std::fs::read_to_string(crate::install::caddy::ADMIN_GUARD_PATH).unwrap_or_default();
-    if guard.trim().is_empty() || guard.contains("@gryonixnexus_tunnel") {
+    if guard.trim().is_empty() || (!rewritten && guard.contains("@gryonixnexus_tunnel")) {
         return Ok(rewritten);
     }
     let state = parse_lockdown_answer(&run_wrapper(&["status"]).await?);
