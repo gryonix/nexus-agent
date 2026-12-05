@@ -171,6 +171,65 @@ fn link_with_param(link: &str, name: &str, value: &str) -> String {
     format!("{head}{marker}{value}{tail}")
 }
 
+/// A VLESS encryption pair from `xray vlessenc`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VlessEncryption {
+    pub decryption: String,
+    pub encryption: String,
+}
+
+const VLESS_ENCRYPTION_PREFIX: &str = "mlkem768x25519plus.";
+
+/// The X25519-authenticated pair, which keeps links short
+pub fn parse_vlessenc(output: &str) -> Option<VlessEncryption> {
+    fn quoted(line: &str, name: &str) -> Option<String> {
+        let rest = line.trim().strip_prefix(&format!("\"{name}\":"))?;
+        let value = rest.trim().trim_matches('"');
+        value.starts_with(VLESS_ENCRYPTION_PREFIX).then(|| value.to_string())
+    }
+    let mut decryption = None;
+    for line in output.lines() {
+        if line.contains("ML-KEM-768") {
+            break;
+        }
+        if decryption.is_none() {
+            decryption = quoted(line, "decryption");
+        } else if let Some(encryption) = quoted(line, "encryption") {
+            return Some(VlessEncryption { decryption: decryption?, encryption });
+        }
+    }
+    None
+}
+
+/// The inbound's current `decryption`, `none` when it is off
+pub fn config_decryption(config: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(config).ok()?;
+    let inbound = value["inbounds"].as_array()?.iter().find(|inbound| inbound["protocol"] == "vless")?;
+    Some(inbound["settings"]["decryption"].as_str().unwrap_or("none").to_string())
+}
+/// The config with this decryption, if different.
+pub fn config_with_decryption(config: &str, decryption: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(config).ok()?;
+    let settings = value
+        .get_mut("inbounds")?
+        .as_array_mut()?
+        .iter_mut()
+        .find(|inbound| inbound["protocol"] == "vless")?
+        .get_mut("settings")?;
+    if settings["decryption"] == decryption {
+        return None;
+    }
+    settings["decryption"] = serde_json::json!(decryption);
+    serde_json::to_string_pretty(&value).ok().map(|text| text + "\n")
+}
+
+/// The link with its `encryption` replaced
+pub fn link_with_encryption(link: &str, encryption: &str) -> String {
+    let Some((head, rest)) = link.split_once("?encryption=") else { return link.to_string() };
+    let tail = rest.find(['&', '#']).map_or("", |end| &rest[end..]);
+    format!("{head}?encryption={encryption}{tail}")
+}
+
 pub fn client_link(input: &Input, uuid: &str, public_key: &str, short_id: &str) -> String {
     format!(
         "vless://{uuid}@{host}:{port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={sni}&fp=chrome&pbk={public_key}&sid={short_id}&type=tcp#gryonixNexus\n",
@@ -225,6 +284,65 @@ mod site_tests {
         let moved = link_with_site(&link, "www.microsoft.com");
         assert!(moved.contains("&sni=www.microsoft.com&fp=chrome&pbk=K"));
         assert!(!moved.contains("apple"));
+    }
+}
+
+#[cfg(test)]
+mod encryption_tests {
+    use super::*;
+
+    const OUTPUT: &str = "Choose one Authentication to use, do not mix them. Ephemeral key exchange is Post-Quantum safe anyway.
+
+Authentication: X25519, not Post-Quantum
+\"decryption\": \"mlkem768x25519plus.native.600s.SERVERKEY\"
+\"encryption\": \"mlkem768x25519plus.native.0rtt.CLIENTKEY\"
+
+Authentication: ML-KEM-768, Post-Quantum
+\"decryption\": \"mlkem768x25519plus.native.600s.PQSERVER\"
+\"encryption\": \"mlkem768x25519plus.native.0rtt.PQCLIENT\"
+";
+
+    #[test]
+    fn the_short_x25519_pair_is_taken() {
+        let pair = parse_vlessenc(OUTPUT).unwrap();
+        assert_eq!(pair.decryption, "mlkem768x25519plus.native.600s.SERVERKEY");
+        assert_eq!(pair.encryption, "mlkem768x25519plus.native.0rtt.CLIENTKEY");
+    }
+
+    #[test]
+    fn output_without_a_pair_is_refused() {
+        assert_eq!(parse_vlessenc(""), None);
+        assert_eq!(parse_vlessenc("\"decryption\": \"none\"\n\"encryption\": \"none\""), None);
+        let only_pq = OUTPUT.split("Authentication: X25519, not Post-Quantum").next().unwrap().to_string()
+            + "Authentication: ML-KEM-768, Post-Quantum\n\"decryption\": \"mlkem768x25519plus.native.600s.A\"\n\"encryption\": \"mlkem768x25519plus.native.0rtt.B\"\n";
+        assert_eq!(parse_vlessenc(&only_pq), None, "the post-quantum-authenticated pair is not used");
+    }
+
+    #[test]
+    fn the_config_follows_the_decryption_and_keeps_the_devices() {
+        let config = config_json(&Input::default(), "U", "P", "S");
+        assert_eq!(config_decryption(&config).as_deref(), Some("none"));
+        assert_eq!(config_with_decryption(&config, "none"), None);
+        let on = config_with_decryption(&config, "mlkem768x25519plus.native.600s.K").unwrap();
+        assert_eq!(config_decryption(&on).as_deref(), Some("mlkem768x25519plus.native.600s.K"));
+        assert_eq!(config_with_decryption(&on, "mlkem768x25519plus.native.600s.K"), None);
+        let value: serde_json::Value = serde_json::from_str(&on).unwrap();
+        assert_eq!(value["inbounds"][0]["settings"]["clients"][0]["id"], "U");
+        assert_eq!(value["inbounds"][0]["settings"]["clients"][0]["flow"], "xtls-rprx-vision");
+        let off = config_with_decryption(&on, "none").unwrap();
+        let (off, original): (serde_json::Value, serde_json::Value) =
+            (serde_json::from_str(&off).unwrap(), serde_json::from_str(&config).unwrap());
+        assert_eq!(off, original, "turning it off restores the original config");
+    }
+
+    #[test]
+    fn the_link_follows_the_encryption_and_nothing_else() {
+        let link = client_link(&Input::default(), "U", "PUB", "SID");
+        let on = link_with_encryption(&link, "mlkem768x25519plus.native.0rtt.K");
+        assert!(on.starts_with("vless://U@"));
+        assert!(on.contains("?encryption=mlkem768x25519plus.native.0rtt.K&flow=xtls-rprx-vision&security=reality"));
+        assert!(on.contains("&pbk=PUB&sid=SID&type=tcp#gryonixNexus"));
+        assert_eq!(link_with_encryption(&on, "none"), link);
     }
 }
 

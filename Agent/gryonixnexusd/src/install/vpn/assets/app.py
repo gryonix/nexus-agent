@@ -802,7 +802,7 @@ def xr_client_conf(cid):
     for c in xr_clients():
         if c["id"] == cid:
             name = urllib.parse.quote(c["name"])
-            return (f"vless://{cid}@{host}:{port}?encryption=none&flow=xtls-rprx-vision"
+            return (f"vless://{cid}@{host}:{port}?encryption={q.get('encryption', 'none')}&flow=xtls-rprx-vision"
                     f"&security=reality&sni={q.get('sni', '')}&fp=chrome"
                     f"&pbk={q.get('pbk', '')}&sid={q.get('sid', '')}&type=tcp#{name}")
     abort(404)

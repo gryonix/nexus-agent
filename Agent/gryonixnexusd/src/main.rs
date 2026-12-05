@@ -1,5 +1,6 @@
 //! gryonixnexusd — control-plane agent for a single gryonixNexus deployment
 
+mod access;
 mod agent_removal;
 mod agent_update;
 mod compose_drift;
@@ -40,6 +41,7 @@ mod native;
 mod security;
 /// Dynamic DNS — the host keeps its own A records current
 mod ddns;
+mod dns_records;
 mod device_keys;
 mod mesh;
 mod metrics;
@@ -69,6 +71,8 @@ mod serial;
 mod service_names;
 mod app_settings_store;
 mod setup_guard;
+mod shared_ca;
+mod post_quantum;
 mod trusted_sources;
 mod state;
 mod uninstall;

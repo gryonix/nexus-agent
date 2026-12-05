@@ -78,7 +78,7 @@ impl Rejection {
     }
 }
 
-fn is_valid_host(value: &str) -> bool {
+pub(crate) fn is_valid_host(value: &str) -> bool {
     !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
@@ -197,6 +197,56 @@ pub async fn refresh_guard() -> Result<bool, String> {
     Ok(true)
 }
 
+pub(crate) async fn read_guard() -> Option<Result<pb::LockdownState, String>> {
+    if !ensure_wrapper() {
+        return None;
+    }
+    Some(run_wrapper(&["status"]).await.map(|stdout| parse_lockdown_answer(&stdout)))
+}
+
+/// Hosts the guard also refuses VPN clients at
+pub(crate) fn deny_vpn_hosts_in(guard: &str) -> Vec<String> {
+    let Some(block) = guard.split("@gryonixnexus_novpn {").nth(1) else { return Vec::new() };
+    let block = block.split('}').next().unwrap_or("");
+    let mut hosts: Vec<String> = block
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("host "))
+        .flat_map(|rest| rest.split_whitespace())
+        .filter(|host| is_valid_host(host))
+        .map(str::to_string)
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+pub(crate) fn deny_vpn_hosts() -> Vec<String> {
+    deny_vpn_hosts_in(&std::fs::read_to_string(guard_path()).unwrap_or_default())
+}
+
+/// Guards exactly these hosts; none lifts the guard
+pub(crate) async fn guard_only(hosts: &[String], deny_vpn: &[String]) -> Result<(), String> {
+    let args = build_set_args(pb::LockdownMode::Only, hosts, Some(deny_vpn))
+        .map_err(|_| "the guard's mode is unreadable".to_string())?;
+    let lifted = args.first().map(String::as_str) == Some("off");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_wrapper(&args).await?;
+    if lifted {
+        forget_deny_vpn_list();
+    }
+    Ok(())
+}
+
+/// Empties the script's no-VPN list, which `off` leaves behind
+fn forget_deny_vpn_list() {
+    let mut list = guard_path().into_os_string();
+    list.push(".novpn");
+    let list = PathBuf::from(list);
+    if std::fs::metadata(&list).map(|meta| meta.len() > 0).unwrap_or(false) {
+        let _ = std::fs::write(&list, "");
+    }
+}
+
 pub async fn get_lockdown(codec: Codec, _req: pb::GetLockdownRequest) -> Resp {
     if !ensure_wrapper() {
         return Rejection::NoWrapper.response();
@@ -230,6 +280,14 @@ mod tests {
     use super::*;
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_vpn_refusals_are_read_from_the_guard_file() {
+        let guard = "@gryonixnexus_novpn {\n    host b.example.net c.example.net\n    host a.example.net\n    remote_ip 10.8.0.0/24\n}\nrespond @gryonixnexus_novpn \"no\" 403\n@other {\n    host z.example.net\n}\n";
+        assert_eq!(deny_vpn_hosts_in(guard), ["a.example.net", "b.example.net", "c.example.net"]);
+        assert!(deny_vpn_hosts_in("").is_empty());
+        assert!(deny_vpn_hosts_in("@gryonixnexus_relay {\n    host a.example.net\n}\n").is_empty());
+    }
 
     fn write_stub(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
@@ -409,6 +467,29 @@ mod tests {
         }
 
         std::env::remove_var("GRYONIXNEXUSD_LOCKDOWN_WRAPPER");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lifting_the_guard_also_forgets_the_no_vpn_list() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("gryonixnexusd-lockdown-lift-{}", std::process::id()));
+        let script = write_stub(&dir, "admin-lockdown.sh", "#!/bin/sh\necho \"$@\" >> \"$(dirname \"$0\")/calls\"\necho off\n");
+        std::fs::write(dir.join("admin-guard"), "").unwrap();
+        std::fs::write(dir.join("admin-guard.novpn"), "vault.example.com").unwrap();
+        std::env::set_var("GRYONIXNEXUSD_LOCKDOWN_WRAPPER", &script);
+        std::env::set_var("GRYONIXNEXUSD_ADMIN_GUARD", dir.join("admin-guard"));
+
+        guard_only(&["vault.example.com".to_string()], &["vault.example.com".to_string()]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("admin-guard.novpn")).unwrap(), "vault.example.com",
+                   "a guard that stays keeps its list");
+        guard_only(&[], &[]).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("admin-guard.novpn")).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap(),
+                   "only vault.example.com --no-vpn vault.example.com\noff\n");
+
+        std::env::remove_var("GRYONIXNEXUSD_LOCKDOWN_WRAPPER");
+        std::env::remove_var("GRYONIXNEXUSD_ADMIN_GUARD");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

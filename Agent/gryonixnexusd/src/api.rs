@@ -80,6 +80,9 @@ async fn route(req: Request<Incoming>, store: Arc<Mutex<Store>>) -> anyhow::Resu
     if let Some(resp) = route_update_2(&path, codec, bytes.clone()).await? {
         return Ok(resp);
     }
+    if let Some(resp) = route_exposure(&path, codec, bytes.clone()).await? {
+        return Ok(resp);
+    }
     if let Some(resp) = route_security(&path, codec, bytes.clone()).await? {
         return Ok(resp);
     }
@@ -619,6 +622,12 @@ async fn route_update_2(path: &str, codec: Codec, bytes: Bytes) -> anyhow::Resul
             let req: pb::OdioCallRequest = codec.decode(&bytes)?;
             Ok(crate::odio_api::odio_call(codec, req).await)
         }).map(Some),
+        _ => Ok(None),
+    }
+}
+
+async fn route_exposure(path: &str, codec: Codec, bytes: Bytes) -> anyhow::Result<Option<Resp>> {
+    match path {
         "/gryonixnexusd.v1.Exposure/GetLocalAliases" => ({
             let req: pb::GetLocalAliasesRequest = codec.decode(&bytes)?;
             Ok(crate::exposure::get_local_aliases(codec, req).await)
@@ -631,6 +640,14 @@ async fn route_update_2(path: &str, codec: Codec, bytes: Bytes) -> anyhow::Resul
             let req: pb::SetHomeOnlyPortsRequest = codec.decode(&bytes)?;
             Ok(crate::exposure::set_home_only_ports(codec, req).await)
         }).map(Some),
+        "/gryonixnexusd.v1.Exposure/SetAccess" => ({
+            let req: pb::SetAccessRequest = codec.decode(&bytes)?;
+            Ok(crate::access::set_access(codec, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.Exposure/GetAccess" => ({
+            let req: pb::GetAccessRequest = codec.decode(&bytes)?;
+            Ok(crate::access::get_access(codec, req).await)
+        }).map(Some),
         "/gryonixnexusd.v1.McpAccess/GetMcpAccess" => ({
             let req: pb::GetMcpAccessRequest = codec.decode(&bytes)?;
             Ok(crate::mcp_access::get_mcp_access(codec, req).await)
@@ -642,6 +659,26 @@ async fn route_update_2(path: &str, codec: Codec, bytes: Bytes) -> anyhow::Resul
         "/gryonixnexusd.v1.Exposure/GetDohAddress" => ({
             let req: pb::GetDohAddressRequest = codec.decode(&bytes)?;
             Ok(crate::exposure::get_doh_address(codec, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.Exposure/GetPostQuantum" => ({
+            let req: pb::GetPostQuantumRequest = codec.decode(&bytes)?;
+            Ok(crate::post_quantum::get_post_quantum(codec, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.Exposure/SetPostQuantum" => ({
+            let req: pb::SetPostQuantumRequest = codec.decode(&bytes)?;
+            Ok(crate::post_quantum::set_post_quantum(codec, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.Exposure/GetSharedCA" => ({
+            let req: pb::GetSharedCaRequest = codec.decode(&bytes)?;
+            Ok(crate::shared_ca::get_shared_ca(codec, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.Exposure/SetSharedCA" => ({
+            let req: pb::SetSharedCaRequest = codec.decode(&bytes)?;
+            Ok(crate::shared_ca::set_shared_ca(codec, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.Exposure/SignProfile" => ({
+            let req: pb::SignProfileRequest = codec.decode(&bytes)?;
+            Ok(crate::shared_ca::sign_profile(codec, req).await)
         }).map(Some),
         "/gryonixnexusd.v1.Exposure/GetLocalRootCA" => ({
             let req: pb::GetLocalRootCaRequest = codec.decode(&bytes)?;
@@ -878,6 +915,14 @@ async fn route_settings(path: &str, codec: Codec, bytes: Bytes, store: Arc<Mutex
         "/gryonixnexusd.v1.Dns/GetDynamicDNS" => ({
             let req: pb::GetDynamicDnsRequest = codec.decode(&bytes)?;
             Ok(ddns::get(codec, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.Dns/PublishServiceRecords" => ({
+            let req: pb::PublishServiceRecordsRequest = codec.decode(&bytes)?;
+            Ok(crate::dns_records::publish(codec, store, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.Dns/ClearResolverCache" => ({
+            let _: pb::ClearResolverCacheRequest = codec.decode(&bytes)?;
+            Ok(crate::dns_records::clear(codec, store).await)
         }).map(Some),
         "/gryonixnexusd.v1.Storage/RunStorageTask" => ({
             let req: pb::StorageTaskRequest = codec.decode(&bytes)?;

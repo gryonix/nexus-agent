@@ -106,7 +106,7 @@ ca /etc/openvpn/pki/ca.crt
 cert /etc/openvpn/pki/issued/tunnel.example.com.crt
 key /etc/openvpn/pki/private/tunnel.example.com.key
 dh none
-ecdh-curve prime256v1
+tls-groups X25519MLKEM768:X25519:prime256v1
 tls-crypt /etc/openvpn/tc.key
 crl-verify /etc/openvpn/crl.pem
 keepalive 10 60

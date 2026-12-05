@@ -67,6 +67,7 @@ pub fn form_body(pairs: &[(&str, &str)]) -> String {
 }
 
 /// The curl config text for one request
+#[cfg(test)]
 pub fn config(request: &Request) -> String {
     config_with(request, false)
 }

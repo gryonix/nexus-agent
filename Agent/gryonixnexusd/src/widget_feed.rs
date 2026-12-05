@@ -64,7 +64,7 @@ fn body(server_id: &str, summary: Value, now: i64, key: Option<[u8; 32]>) -> Vec
     json!({ "data": data }).to_string().into_bytes()
 }
 
-/// The summary as only the server's phones can open it: nonce, then ciphertext
+/// Seals the summary for the server's phones: nonce, then ciphertext
 fn seal(key: &[u8; 32], server_id: &str, plain: &[u8]) -> Option<String> {
     use base64::Engine;
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -230,7 +230,7 @@ mod tests {
                 "a blob moved to another server does not open");
     }
 
-    /// Sealed once here; the Swift widget test opens the same bytes
+    /// The Swift widget test opens these same sealed bytes
     const GOLDEN: &str = "qydxCPQIXHh2ciexuEGEIElEpFujfEeXJH9WMQPklRXRRyKY2tbrpjVLnPf/c9aMZg8zRA6Uuzd0V/oPLbqCg76onBnPjo3yJao/BLKZZXx0ym0bp4as0twmTpnipzSwskvA30srm7cESciPBxgx20I1rf4ziBo=";
 
     #[test]

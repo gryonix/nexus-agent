@@ -113,7 +113,8 @@ pub async fn probe_public_ports(codec: Codec, req: pb::ProbePublicPortsRequest) 
 
 /// Caddy's local root certificate, PEM
 pub async fn get_local_root_ca(codec: Codec, _req: pb::GetLocalRootCaRequest) -> Resp {
-    let pem = std::fs::read_to_string(root_ca_path()).unwrap_or_default();
+    let pem = crate::shared_ca::shared_root_pem()
+        .unwrap_or_else(|| std::fs::read_to_string(root_ca_path()).unwrap_or_default());
     let pem = if pem.contains("BEGIN CERTIFICATE") { pem } else { String::new() };
     encode(codec, &pb::GetLocalRootCaResponse { pem })
 }
@@ -214,23 +215,30 @@ pub async fn set_local_alias(codec: Codec, req: pb::SetLocalAliasRequest) -> Res
     encode_aliases(codec)
 }
 
-/// Keeps the listed ports to private addresses
-pub async fn set_home_only_ports(codec: Codec, req: pb::SetHomeOnlyPortsRequest) -> Resp {
+/// Writes the home-only rules for these ports; none removes them
+pub(crate) async fn apply_home_only_ports(ports: &[crate::install::firewall::Port]) -> Result<(), String> {
     use crate::install::{firewall, home_only_ports};
-    let pairs: Vec<(String, u32)> = req.ports.iter().map(|p| (p.proto.clone(), p.port)).collect();
-    let ports = match home_only_ports::parse(&pairs) {
-        Ok(ports) => ports,
-        Err(why) => return connect_error(StatusCode::BAD_REQUEST, "invalid_argument", &why),
-    };
-    let text = home_only_ports::rules(&ports);
-    if let Err(why) = firewall::apply_rules(home_only_ports::LABEL, &text).await {
-        return rules_refused(&why);
-    }
+    let text = home_only_ports::rules(ports);
+    firewall::apply_rules(home_only_ports::LABEL, &text).await?;
     if text.is_empty() {
         let _ = tokio::process::Command::new(firewall::nft_bin())
             .args(["delete", "table", "inet", "gryonixnexus_home_only"])
             .output()
             .await;
+    }
+    Ok(())
+}
+
+/// Keeps the listed ports to private addresses
+pub async fn set_home_only_ports(codec: Codec, req: pb::SetHomeOnlyPortsRequest) -> Resp {
+    use crate::install::home_only_ports;
+    let pairs: Vec<(String, u32)> = req.ports.iter().map(|p| (p.proto.clone(), p.port)).collect();
+    let ports = match home_only_ports::parse(&pairs) {
+        Ok(ports) => ports,
+        Err(why) => return connect_error(StatusCode::BAD_REQUEST, "invalid_argument", &why),
+    };
+    if let Err(why) = apply_home_only_ports(&ports).await {
+        return rules_refused(&why);
     }
     let kept = ports.iter().map(|p| pb::HomeOnlyPort { proto: p.proto.to_string(), port: u32::from(p.port) }).collect();
     codec

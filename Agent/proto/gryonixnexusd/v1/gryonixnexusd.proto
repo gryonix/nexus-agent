@@ -359,6 +359,16 @@ service Exposure {
   rpc ProbePublicPorts(ProbePublicPortsRequest) returns (ProbePublicPortsResponse);
   // The public key of the local certificate authority Caddy signs internal sites with.
   rpc GetLocalRootCA(GetLocalRootCARequest) returns (GetLocalRootCAResponse);
+  // The shared certificate authority Caddy signs internal sites with, if any.
+  rpc GetSharedCA(GetSharedCARequest) returns (SharedCAState);
+  // Makes Caddy sign internal sites with a shared intermediate; empty root undoes it.
+  rpc SetSharedCA(SetSharedCARequest) returns (SharedCAState);
+  // Signs a configuration profile with this server's public certificate.
+  rpc SignProfile(SignProfileRequest) returns (SignProfileResponse);
+  // Which of this server's channels offer a quantum-safe key exchange.
+  rpc GetPostQuantum(GetPostQuantumRequest) returns (PostQuantumState);
+  // Turns the quantum-safe key exchange of one channel on or off.
+  rpc SetPostQuantum(SetPostQuantumRequest) returns (PostQuantumState);
   // The secret DNS-over-HTTPS address of a DNS filter, read from the Caddyfile.
   rpc GetDohAddress(GetDohAddressRequest) returns (GetDohAddressResponse);
   // Sites that also answer at a .local name on the home network.
@@ -368,6 +378,50 @@ service Exposure {
   // Lets only private addresses reach these ports, Docker-published ones too.
   // An empty list removes the rules.
   rpc SetHomeOnlyPorts(SetHomeOnlyPortsRequest) returns (SetHomeOnlyPortsResponse);
+  // Who may reach one service, set in one call: the site guard, the ports and
+  // the home .local name follow the mode together. The answer lists every
+  // service the agent keeps a mode for, each read back from the live settings.
+  rpc SetAccess(SetAccessRequest) returns (AccessState);
+  rpc GetAccess(GetAccessRequest) returns (AccessState);
+}
+
+enum AccessMode {
+  ACCESS_MODE_UNSPECIFIED = 0;
+  // Home network only; VPN clients are refused at the site too.
+  ACCESS_MODE_HOME_ONLY = 1;
+  // Home network and the VPN; closed from the internet.
+  ACCESS_MODE_HOME_AND_VPN = 2;
+  // Open from the internet; the agent forgets the service.
+  ACCESS_MODE_INTERNET = 3;
+}
+
+message SetAccessRequest {
+  // The catalog id of the service.
+  string service = 1;
+  AccessMode mode = 2;
+  // Public names of the service's web sites.
+  repeated string hosts = 3;
+  // Ports the service publishes on the host.
+  repeated HomeOnlyPort ports = 4;
+}
+
+message GetAccessRequest {}
+
+message ServiceAccess {
+  string service = 1;
+  AccessMode mode = 2;
+  repeated string hosts = 3;
+  repeated HomeOnlyPort ports = 4;
+  // False when the live settings no longer match the mode.
+  bool in_sync = 5;
+  // Stable ids of what differs: "guard", "vpn_rule", "ports", "local_name".
+  repeated string problems = 6;
+  // The .local name each site answers at, for the sites that have one.
+  repeated LocalAlias local_names = 7;
+}
+
+message AccessState {
+  repeated ServiceAccess services = 1;
 }
 
 message HomeOnlyPort {
@@ -511,6 +565,53 @@ message ProbePublicPortsResponse {
 }
 
 message GetLocalRootCARequest {}
+
+message GetSharedCARequest {}
+
+message SetSharedCARequest {
+  // PEM of the shared root; empty returns to Caddy's own authority.
+  string root_pem = 1;
+  // PEM of this server's intermediate, signed by the root.
+  string intermediate_pem = 2;
+  // PEM of the intermediate's private key.
+  string intermediate_key_pem = 3;
+}
+
+message SharedCAState {
+  // PEM of the shared root; empty while Caddy uses its own.
+  string root_pem = 1;
+  // PEM of this server's intermediate.
+  string intermediate_pem = 2;
+}
+
+message SignProfileRequest {
+  // The unsigned profile, as XML property list bytes.
+  bytes profile = 1;
+}
+
+message GetPostQuantumRequest {}
+
+message SetPostQuantumRequest {
+  // "https" or "openvpn".
+  string channel = 1;
+  bool on = 2;
+}
+
+message PostQuantumState {
+  // Caddy offers X25519MLKEM768 to browsers and apps.
+  bool https = 1;
+  // OpenVPN offers X25519MLKEM768 on its control channel.
+  bool openvpn = 2;
+  // OpenVPN runs here, so its switch means something.
+  bool openvpn_installed = 3;
+}
+
+message SignProfileResponse {
+  // The signed profile; empty when no public certificate is here.
+  bytes signed = 1;
+  // The name the signing certificate was issued to.
+  string signer = 2;
+}
 
 message GetDohAddressRequest {
   // Service id: "pihole" or "adguard-home".
@@ -873,6 +974,48 @@ service Dns {
   // state as re-read from the host, like every other mutating verb here.
   rpc SetDynamicDNS(SetDynamicDNSRequest) returns (DynamicDNSState);
   rpc GetDynamicDNS(GetDynamicDNSRequest) returns (DynamicDNSState);
+  // A service's A records, written with the token the host keeps, then the
+  // host's own resolver forgets what it cached about those names.
+  rpc PublishServiceRecords(PublishServiceRecordsRequest) returns (PublishServiceRecordsResult);
+  // Only the cache part, after the app published the records itself.
+  rpc ClearResolverCache(ClearResolverCacheRequest) returns (ClearResolverCacheResult);
+}
+
+message PublishServiceRecordsRequest {
+  // The domains the server answers on; each name goes to the longest match.
+  repeated string zones = 1;
+  repeated string names = 2;
+  // The IPv4 address the names point at.
+  string address = 3;
+  // A Cloudflare token to keep on the host. Empty uses the one it holds.
+  string token = 4;
+  // Remove the records that point at `address` instead of adding them.
+  bool remove = 5;
+}
+
+message PublishServiceRecordsResult {
+  // False: the host holds no token, nothing was touched.
+  bool has_token = 1;
+  repeated ZoneRecordsOutcome zones = 2;
+  // Names already pointing somewhere else, left alone.
+  repeated string elsewhere = 3;
+  // Whether a local resolver's cache was cleared.
+  bool cache_cleared = 4;
+}
+
+message ZoneRecordsOutcome {
+  string zone = 1;
+  // Records created, updated or removed.
+  uint32 changed = 2;
+  uint32 failed = 3;
+  // Why the zone could not be used at all; empty when it could.
+  string error = 4;
+}
+
+message ClearResolverCacheRequest {}
+
+message ClearResolverCacheResult {
+  bool cleared = 1;
 }
 
 message SetDynamicDNSRequest {

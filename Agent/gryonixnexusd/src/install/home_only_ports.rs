@@ -38,6 +38,30 @@ pub fn rules(ports: &[Port]) -> String {
     out
 }
 
+/// Ports a drop-in text keeps to private addresses
+pub fn installed(text: &str) -> Vec<Port> {
+    let mut found = Vec::new();
+    let prefix = format!("add rule {TABLE} input ");
+    for line in text.lines().filter_map(|line| line.strip_prefix(prefix.as_str())) {
+        let mut words = line.split_whitespace();
+        let proto = match words.next() {
+            Some("tcp") => Proto::Tcp,
+            Some("udp") => Proto::Udp,
+            _ => continue,
+        };
+        let Some(set) = line.split_once('{').and_then(|(_, rest)| rest.split_once('}')).map(|(set, _)| set) else {
+            continue;
+        };
+        for port in set.split(',').filter_map(|p| p.trim().parse::<u16>().ok()) {
+            let port = if proto == Proto::Tcp { Port::tcp(port) } else { Port::udp(port) };
+            if !found.contains(&port) {
+                found.push(port);
+            }
+        }
+    }
+    found
+}
+
 /// Ports from the request, refusing unknown protocols
 pub fn parse(ports: &[(String, u32)]) -> Result<Vec<Port>, String> {
     ports
@@ -65,6 +89,18 @@ mod tests {
         assert_eq!(text.matches("drop\n").count(), 8);
         assert!(text.starts_with("# Managed by gryonixNexus: home-only ports.\nadd table inet gryonixnexus_home_only\nflush table"));
         assert_eq!(rules(&[]), "");
+    }
+
+    #[test]
+    fn installed_ports_read_back_what_the_rules_wrote() {
+        let ports = [Port::tcp(8123), Port::udp(51820), Port::tcp(25565)];
+        let back = installed(&rules(&ports));
+        assert_eq!(back.len(), 3);
+        for port in ports {
+            assert!(back.contains(&port), "{port:?}");
+        }
+        assert!(installed("").is_empty());
+        assert!(installed("add rule inet other input tcp dport { 1 } drop\n").is_empty());
     }
 
     #[test]

@@ -165,7 +165,7 @@ const PSONO_KEYGEN_TIMEOUT_SECS: u64 = 900;
 const PASSBOLT_READY_DEADLINE_SECS: u64 = 300;
 const PASSBOLT_EXEC_TIMEOUT_SECS: u64 = 60;
 
-const CADDYFILE_PATH: &str = "/etc/caddy/Caddyfile";
+pub(crate) const CADDYFILE_PATH: &str = "/etc/caddy/Caddyfile";
 const CADDYFILE_PREVIOUS: &str = "/etc/caddy/Caddyfile.gryonixnexus-previous";
 
 /// Held while the Caddyfile is read, changed and written
@@ -1309,6 +1309,7 @@ fn apply_texts(input: &mut Input, req: &pb::InstallServiceRequest) {
         ("passbolt_hostname", &mut input.passbolt_hostname),
         ("vpn_hostname", &mut input.vpn_hostname),
         ("xray_reality_new_key", &mut input.xray_reality_new_key),
+        ("xray_reality_post_quantum", &mut input.xray_reality_post_quantum),
     ];
     for (key, slot) in slots {
         *slot = req.settings.get(key).cloned().unwrap_or_default();
@@ -6003,7 +6004,7 @@ async fn curl_with_stdin(args: &[String], input: &str) -> io::Result<std::proces
     child.wait_with_output().await
 }
 
-fn openssl_bin() -> PathBuf {
+pub(crate) fn openssl_bin() -> PathBuf {
     PathBuf::from(std::env::var("GRYONIXNEXUSD_INSTALL_OPENSSL_BIN").unwrap_or_else(|_| "openssl".to_string()))
 }
 
@@ -6858,6 +6859,9 @@ async fn reload_caddy(sink: &EventSink) -> Result<(), String> {
     if let Err(why) = home_network::write_files(CADDYFILE_PATH, tunnel) {
         let _ = sink.step(&format!("home network access not updated: {why}")).await;
     }
+    if let Err(why) = crate::post_quantum::write_files(CADDYFILE_PATH) {
+        let _ = sink.step(&format!("quantum-safe HTTPS not updated: {why}")).await;
+    }
     check_caddyfile(sink).await?;
     if run_quiet(&systemctl_bin(), &["reload", "caddy"]).await.is_err() {
         if run_quiet(&systemctl_bin(), &["is-active", "--quiet", "caddy"]).await.is_ok() {
@@ -6938,6 +6942,7 @@ pub async fn apply_caddyfile_edit(edit: impl Fn(&str) -> Result<String, String>)
         let existing = std::fs::read_to_string(CADDYFILE_PATH)
             .map_err(|err| format!("could not read {CADDYFILE_PATH}: {err}"))?;
         let rewritten = edit(&existing)?;
+        let rewritten = quantum_ready(&rewritten);
         std::fs::write(CADDYFILE_PREVIOUS, &existing)
             .map_err(|err| format!("could not keep a copy of {CADDYFILE_PATH}: {err}"))?;
         write_replacing(Path::new(CADDYFILE_PATH), &rewritten)
@@ -6953,6 +6958,18 @@ pub async fn apply_caddyfile_edit(edit: impl Fn(&str) -> Result<String, String>)
     }
     let _ = std::fs::remove_file(CADDYFILE_PREVIOUS);
     Ok(())
+}
+
+/// The text with quantum-safe imports, once their snippet exists
+fn quantum_ready(text: &str) -> String {
+    let snippet = std::path::Path::new(crate::post_quantum::SNIPPET_PATH);
+    if !snippet.exists() {
+        let wanted = crate::post_quantum::snippet(crate::post_quantum::is_on("https"));
+        if std::fs::write(snippet, wanted).is_err() {
+            return text.to_string();
+        }
+    }
+    crate::post_quantum::with_imports(text)
 }
 
 /// The Caddyfile as it stands, empty when missing
@@ -7026,7 +7043,8 @@ pub async fn reconcile_home_network() -> Result<(), String> {
         return Ok(());
     }
     let tunnel = home_network::tunnel_running().await;
-    if with_caddyfile_lock(|| home_network::write_files(CADDYFILE_PATH, tunnel))? {
+    let quantum = with_caddyfile_lock(|| crate::post_quantum::write_files(CADDYFILE_PATH))?;
+    if with_caddyfile_lock(|| home_network::write_files(CADDYFILE_PATH, tunnel))? || quantum {
         run_quiet(&systemctl_bin(), &["reload", "caddy"])
             .await
             .map_err(|()| "Caddy did not take the home network sites".to_string())?;
@@ -7080,11 +7098,11 @@ pub(super) async fn run_quiet_public(bin: &str, args: &[&str]) -> Result<(), ()>
     run_quiet(bin, args).await
 }
 
-fn systemctl_bin() -> String {
+pub(crate) fn systemctl_bin() -> String {
     std::env::var("GRYONIXNEXUSD_INSTALL_SYSTEMCTL_BIN").unwrap_or_else(|_| "systemctl".to_string())
 }
 
-async fn run_quiet(bin: &str, args: &[&str]) -> Result<(), ()> {
+pub(crate) async fn run_quiet(bin: &str, args: &[&str]) -> Result<(), ()> {
     match tokio::process::Command::new(bin).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().await {
         Ok(status) if status.success() => Ok(()),
         _ => Err(()),
@@ -7615,6 +7633,7 @@ async fn install_xray_steps(input: &Input, sink: &EventSink) -> Result<(), Strin
             .map_err(|err| format!("could not write {}: {err}", config_path.display()))?;
         let _ = sink.step("generated the XRay keys and client link").await;
     }
+    site_changed |= apply_post_quantum(input, &dir, &config_path, &link_path, sink).await?;
     let dns_allowed = allow_vpn_dns_through_xray(&config_path)?;
     for path in [&config_path, &link_path] {
         set_mode(path, 0o600).map_err(|err| format!("could not set the mode of {}: {err}", path.display()))?;
@@ -7659,6 +7678,67 @@ async fn rotate_reality_key(
     std::fs::write(&marker, token).map_err(|err| format!("could not write {}: {err}", marker.display()))?;
     let _ = sink.step("gave XRay a new Reality key; devices need their configuration again").await;
     Ok(true)
+}
+/// Turns VLESS encryption on or off, keeping keys.
+async fn apply_post_quantum(
+    input: &Input,
+    dir: &Path,
+    config_path: &Path,
+    link_path: &Path,
+    sink: &EventSink,
+) -> Result<bool, String> {
+    let wanted = match input.xray_reality_post_quantum.trim() {
+        "true" => true,
+        "false" => false,
+        _ => return Ok(false),
+    };
+    let config = std::fs::read_to_string(config_path)
+        .map_err(|err| format!("could not read {}: {err}", config_path.display()))?;
+    let current = xray::config_decryption(&config).ok_or("the XRay config has no VLESS inbound")?;
+    if (current != "none") == wanted {
+        return Ok(false);
+    }
+    let (decryption, encryption) = if wanted {
+        let pair = vless_encryption_pair(dir).await?;
+        (pair.decryption, pair.encryption)
+    } else {
+        ("none".to_string(), "none".to_string())
+    };
+    let changed = xray::config_with_decryption(&config, &decryption)
+        .ok_or("the XRay config could not take the VLESS encryption")?;
+    let link = std::fs::read_to_string(link_path)
+        .map_err(|err| format!("could not read {}: {err}", link_path.display()))?;
+    write_secret(link_path, &xray::link_with_encryption(&link, &encryption), 0o600)
+        .map_err(|err| format!("could not write {}: {err}", link_path.display()))?;
+    write_secret(config_path, &changed, 0o600)
+        .map_err(|err| format!("could not write {}: {err}", config_path.display()))?;
+    let _ = sink
+        .step(if wanted {
+            "turned on quantum-safe VLESS encryption; devices need their configuration again"
+        } else {
+            "turned off VLESS encryption; devices need their configuration again"
+        })
+        .await;
+    Ok(true)
+}
+
+/// The saved VLESS encryption pair, made once with `xray vlessenc`
+async fn vless_encryption_pair(dir: &Path) -> Result<xray::VlessEncryption, String> {
+    let saved = dir.join(".vlessenc");
+    if let Ok(text) = std::fs::read_to_string(&saved) {
+        let mut lines = text.lines();
+        if let (Some(decryption), Some(encryption)) = (lines.next(), lines.next()) {
+            if !decryption.is_empty() && !encryption.is_empty() {
+                return Ok(xray::VlessEncryption { decryption: decryption.into(), encryption: encryption.into() });
+            }
+        }
+    }
+    let output = docker_run_capture_trimmed(&docker_run_once_args(xray::IMAGE, &["vlessenc"]), "xray vlessenc").await?;
+    let pair = xray::parse_vlessenc(&output)
+        .ok_or_else(|| format!("xray vlessenc returned no usable pair: {}", truncate(&output)))?;
+    write_secret(&saved, &format!("{}\n{}\n", pair.decryption, pair.encryption), 0o600)
+        .map_err(|err| format!("could not write {}: {err}", saved.display()))?;
+    Ok(pair)
 }
 
 /// Lets XRay reach this server's resolver relay
@@ -8256,6 +8336,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn quantum_safe_vless_follows_the_setting_and_keeps_the_devices() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp("xray-post-quantum");
+        let pair = "\"decryption\": \"mlkem768x25519plus.native.600s.SERVER\"\n\"encryption\": \"mlkem768x25519plus.native.0rtt.CLIENT\"";
+        let script = write_stub(&dir, "docker", &format!("#!/bin/sh\ncase \"$4\" in\n  vlessenc) cat <<'EOF'\nAuthentication: X25519, not Post-Quantum\n{pair}\nEOF\n  ;;\nesac\n"));
+        std::env::set_var("GRYONIXNEXUSD_INSTALL_DOCKER_BIN", &script);
+
+        let mut input = Input { xray_reality_path: dir.join("xray").display().to_string(), ..Input::default() };
+        let config_path = PathBuf::from(xray::config_path(&input));
+        let link_path = PathBuf::from(xray::link_path(&input));
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        std::fs::write(&config_path, xray::config_json(&input, uuid, "PRIVATE", "abcd1234")).unwrap();
+        std::fs::write(&link_path, xray::client_link(&input, uuid, "PUBLIC", "abcd1234")).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let sink = EventSink { tx, codec: Codec::Proto, service_id: "vpn".to_string(), journal: None, sequence: AtomicU64::new(0) };
+        let xray_dir = PathBuf::from(xray::dir(&input));
+        let apply = |input: &Input| {
+            let (xray_dir, config_path, link_path, sink) = (xray_dir.clone(), config_path.clone(), link_path.clone(), &sink);
+            let input = input.clone();
+            async move { apply_post_quantum(&input, &xray_dir, &config_path, &link_path, sink).await }
+        };
+
+        assert_eq!(apply(&input).await, Ok(false), "no setting, nothing changes");
+        input.xray_reality_post_quantum = "true".into();
+        assert_eq!(apply(&input).await, Ok(true));
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        assert_eq!(xray::config_decryption(&config).as_deref(), Some("mlkem768x25519plus.native.600s.SERVER"));
+        assert!(config.contains(uuid) && config.contains("PRIVATE"), "devices and keys stay");
+        let link = std::fs::read_to_string(&link_path).unwrap();
+        assert!(link.contains("?encryption=mlkem768x25519plus.native.0rtt.CLIENT&flow=xtls-rprx-vision"), "{link}");
+        assert!(link.contains("pbk=PUBLIC") && link.contains(uuid));
+        assert_eq!(apply(&input).await, Ok(false), "already on");
+
+        std::env::set_var("GRYONIXNEXUSD_INSTALL_DOCKER_BIN", dir.join("missing"));
+        input.xray_reality_post_quantum = "false".into();
+        assert_eq!(apply(&input).await, Ok(true));
+        assert_eq!(xray::config_decryption(&std::fs::read_to_string(&config_path).unwrap()).as_deref(), Some("none"));
+        assert!(std::fs::read_to_string(&link_path).unwrap().contains("?encryption=none&"));
+        input.xray_reality_post_quantum = "true".into();
+        assert_eq!(apply(&input).await, Ok(true), "the saved pair is reused without docker");
+        assert_eq!(
+            xray::config_decryption(&std::fs::read_to_string(&config_path).unwrap()).as_deref(),
+            Some("mlkem768x25519plus.native.600s.SERVER")
+        );
+
+        std::env::remove_var("GRYONIXNEXUSD_INSTALL_DOCKER_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ─────────────────────────── id gate ───────────────────────────
 
     #[test]
@@ -8720,6 +8851,7 @@ mod tests {
         "amnezia_wg_path", "amnezia_wg_port",
         "shadowsocks_path", "shadowsocks_port",
         "xray_reality_path", "xray_reality_port", "xray_reality_sni", "xray_reality_new_key",
+        "xray_reality_post_quantum",
         "openvpn_path", "openvpn_port",
         "crowdsec_enabled",
         "vpn_protocols",

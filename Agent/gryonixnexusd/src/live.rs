@@ -467,12 +467,15 @@ fn rising(last: i64, now: i64) -> i64 {
 
 fn next_timestamp(now: i64) -> i64 {
     static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-    let mut taken = now;
-    let _ = LAST.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |last| {
-        taken = rising(last, now);
-        Some(taken)
-    });
-    taken
+    let order = std::sync::atomic::Ordering::SeqCst;
+    let mut last = LAST.load(order);
+    loop {
+        let taken = rising(last, now);
+        match LAST.compare_exchange_weak(last, taken, order, order) {
+            Ok(_) => return taken,
+            Err(actual) => last = actual,
+        }
+    }
 }
 
 async fn deliver_now(suffix: &str, mut body: Value) {

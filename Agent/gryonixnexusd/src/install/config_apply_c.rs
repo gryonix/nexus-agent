@@ -6,7 +6,7 @@ use super::app_settings::{is_on, value};
 use super::config_edit::{rewrite, set_py_assign, set_yaml_scalar};
 use super::context::Input;
 use super::execute::EventSink;
-use super::{litellm, psono, searxng, seafile};
+use super::{psono, seafile};
 use crate::service_users::docker::{self, Call};
 
 fn stored(input: &Input, key: &str) -> bool {
@@ -179,6 +179,7 @@ pub async fn after_install(label: &str, input: &Input, sink: &EventSink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::install::{litellm, searxng};
 
     fn with(pairs: &[(&str, &str)]) -> Input {
         let mut input = Input::default();

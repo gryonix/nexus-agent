@@ -38,6 +38,8 @@ pub fn setup_script(service: &str, device: &str, mixer: &str) -> String {
     rule_script(service, &card, &control_lookup(&card, mixer))
 }
 
+/// Used by the audio module binary, not the agent
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn config_script(service: &str, conf: &str) -> String {
     let card = "$card";
     let lookup = format!("control=\"$mix\"\n[ -n \"$control\" ] || {}", control_lookup(card, ""));

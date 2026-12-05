@@ -164,6 +164,8 @@ pub struct Input {
     pub xray_reality_sni: String,
     /// One request for a new Reality key, by its token
     pub xray_reality_new_key: String,
+    /// Sets VLESS encryption on or off.
+    pub xray_reality_post_quantum: String,
     pub openvpn_path: String,
     pub openvpn_port: u16,
     pub mailcow_path: String,
@@ -243,6 +245,7 @@ impl Default for Input {
             xray_reality_path: "/opt/xray".to_string(), xray_reality_port: 8443,
             xray_reality_sni: "www.apple.com".to_string(),
             xray_reality_new_key: String::new(),
+            xray_reality_post_quantum: String::new(),
             openvpn_path: "/opt/openvpn".to_string(), openvpn_port: 1194,
             mailcow_path: "/opt/mailcow-dockerized".to_string(),
             docker_mailserver_path: "/opt/docker-mailserver".to_string(),

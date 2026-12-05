@@ -92,13 +92,18 @@ pub async fn gitlab(input: &Input, sink: &EventSink) {
 
 /// The sign-in header for AdGuard's API
 fn adguard_auth(input: &Input, store: &Arc<Mutex<Store>>) -> Option<String> {
-    let (user, password) = vault_login(store, adguard::SERVICE_ID).or_else(|| adguard_from_files(input))?;
+    adguard_header(&input.adguard_path, store)
+}
+
+/// The sign-in header for the AdGuard installed in `dir`
+pub(crate) fn adguard_header(dir: &str, store: &Arc<Mutex<Store>>) -> Option<String> {
+    let (user, password) = vault_login(store, adguard::SERVICE_ID).or_else(|| adguard_from_files(dir))?;
     let pair = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
     Some(format!("Basic {pair}"))
 }
 
-fn adguard_from_files(input: &Input) -> Option<(String, String)> {
-    let dir = std::path::Path::new(&input.adguard_path);
+fn adguard_from_files(dir: &str) -> Option<(String, String)> {
+    let dir = std::path::Path::new(dir);
     let env = std::fs::read_to_string(dir.join(".env")).ok()?;
     let password = env.lines().find_map(|line| line.strip_prefix("ADGUARD_ADMIN_PASSWORD="))?;
     let yaml = std::fs::read_to_string(dir.join("conf/AdGuardHome.yaml")).ok()?;
