@@ -184,12 +184,12 @@ pub fn adguard_changes(input: &Input) -> Vec<AdguardChange> {
 }
 
 pub fn adguard_request(auth: &str, method: &'static str, port: u16, path: &str, body: Option<String>) -> Request {
-    Request {
-        method,
-        url: format!("http://127.0.0.1:{port}{path}"),
-        headers: vec![("Authorization".into(), auth.to_string()), ("Content-Type".into(), "application/json".into())],
-        body,
+    let mut headers = vec![("Authorization".into(), auth.to_string())];
+    // AdGuard refuses a JSON type on an empty body
+    if body.is_some() {
+        headers.push(("Content-Type".into(), "application/json".into()));
     }
+    Request { method, url: format!("http://127.0.0.1:{port}{path}"), headers, body }
 }
 
 pub fn toggle_path(area: &str, on: bool) -> String {
@@ -332,6 +332,9 @@ mod tests {
         let request = adguard_request("Basic abc", "POST", 8087, "/control/parental/enable", None);
         assert!(!request.url.contains("abc"));
         assert_eq!(request.headers[0].1, "Basic abc");
+        assert_eq!(request.headers.len(), 1, "an empty body carries no JSON type");
+        let put = adguard_request("Basic abc", "PUT", 8087, "/control/safesearch/settings", Some("{}".into()));
+        assert!(put.headers.iter().any(|(name, value)| name == "Content-Type" && value == "application/json"));
     }
 
     #[test]
