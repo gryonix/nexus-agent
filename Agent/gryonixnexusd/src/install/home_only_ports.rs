@@ -63,8 +63,12 @@ pub fn installed(text: &str) -> Vec<Port> {
 }
 
 /// Ports from the request, refusing unknown protocols
+/// Mail from other servers arrives here; closing it loses mail
+pub const MAIL_DELIVERY: Port = Port::tcp(25);
+
+/// Requested ports, minus the one mail delivery needs
 pub fn parse(ports: &[(String, u32)]) -> Result<Vec<Port>, String> {
-    ports
+    let parsed: Result<Vec<Port>, String> = ports
         .iter()
         .map(|(proto, port)| {
             let port = u16::try_from(*port).ok().filter(|p| *p > 0).ok_or_else(|| format!("{port} is not a port"))?;
@@ -74,12 +78,19 @@ pub fn parse(ports: &[(String, u32)]) -> Result<Vec<Port>, String> {
                 other => Err(format!("{other} is not tcp or udp")),
             }
         })
-        .collect()
+        .collect();
+    Ok(parsed?.into_iter().filter(|port| *port != MAIL_DELIVERY).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_delivery_is_never_kept_home() {
+        let ports = parse(&[("tcp".into(), 25), ("tcp".into(), 993)]).unwrap();
+        assert_eq!(ports, vec![Port::tcp(993)]);
+    }
 
     #[test]
     fn docker_and_host_ports_are_kept_to_private_sources() {
