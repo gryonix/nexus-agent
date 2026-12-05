@@ -192,6 +192,13 @@ fn invalid(why: &str) -> Resp {
     connect_error(StatusCode::BAD_REQUEST, "invalid_argument", why)
 }
 
+/// Mail services other servers must always reach
+const MAIL_SERVICES: [&str; 3] = ["mailcow", "docker-mailserver", "mailu"];
+
+fn is_mail(service: &str) -> bool {
+    MAIL_SERVICES.contains(&service)
+}
+
 /// The entry a request describes, or why not
 fn entry_of(req: &pb::SetAccessRequest) -> Result<Entry, String> {
     let service = req.service.trim().to_string();
@@ -199,6 +206,9 @@ fn entry_of(req: &pb::SetAccessRequest) -> Result<Entry, String> {
         return Err("the service id is not a catalog id".to_string());
     }
     let mode = Mode::from_pb(req.mode).ok_or("the access mode is required")?;
+    if mode.closed() && is_mail(&service) {
+        return Err("mail must stay open to the internet, or other servers cannot deliver".to_string());
+    }
     let hosts = sorted(req.hosts.iter().map(|host| host.trim().to_ascii_lowercase()).collect());
     if hosts.len() > MAX_HOSTS || hosts.iter().any(|host| !crate::lockdown::is_valid_host(host)) {
         return Err(format!("between 0 and {MAX_HOSTS} plain host names"));
@@ -233,9 +243,10 @@ async fn read_live() -> Result<Live, String> {
     })
 }
 
-/// Opens port 25 again where an older agent kept it home
+/// Reopens port 25 for incoming mail
 pub async fn release_mail_delivery() {
     let _turn = LOCK.lock().await;
+    open_mail_services().await;
     let path = crate::install::firewall::drop_in_path(home_only_ports::LABEL);
     let live = home_only_ports::installed(&std::fs::read_to_string(path).unwrap_or_default());
     if !live.contains(&home_only_ports::MAIL_DELIVERY) {
@@ -245,6 +256,30 @@ pub async fn release_mail_delivery() {
     match crate::exposure::apply_home_only_ports(&kept).await {
         Ok(()) => tracing::info!("port 25 is open again, so mail from other servers arrives"),
         Err(why) => tracing::warn!(%why, "could not open port 25 again"),
+    }
+}
+
+/// Opens mail that an older app closed
+async fn open_mail_services() {
+    let mut entries = read_entries();
+    let closed: Vec<Entry> = entries.iter().filter(|entry| is_mail(&entry.service) && entry.mode.closed()).cloned().collect();
+    for old in closed {
+        let Ok(live) = read_live().await else { return };
+        let open = Entry { mode: Mode::Internet, ..old.clone() };
+        let outcome = match plan(&live, Some(&old), &open) {
+            Ok(planned) => apply(&live, &planned).await,
+            Err(why) => Err(why),
+        };
+        match outcome {
+            Ok(()) => {
+                entries.retain(|kept| kept.service != old.service);
+                tracing::info!(service = old.service, "mail is open to the internet again");
+            }
+            Err(why) => tracing::warn!(%why, service = old.service, "could not open mail again"),
+        }
+    }
+    if let Err(why) = write_entries(&entries) {
+        tracing::warn!(%why, "could not keep the access modes");
     }
 }
 
@@ -395,6 +430,14 @@ mod tests {
 
     fn entry(mode: Mode, hosts: &[&str], ports: &[Port]) -> Entry {
         Entry { service: "home-assistant".into(), mode, hosts: hosts.iter().map(|h| h.to_string()).collect(), ports: ports.to_vec() }
+    }
+
+    #[test]
+    fn mail_cannot_be_closed() {
+        let req = pb::SetAccessRequest { service: "mailcow".into(), mode: pb::AccessMode::HomeAndVpn as i32, ..Default::default() };
+        assert!(entry_of(&req).unwrap_err().contains("mail must stay open"));
+        let open = pb::SetAccessRequest { service: "mailcow".into(), mode: pb::AccessMode::Internet as i32, ..Default::default() };
+        assert!(entry_of(&open).is_ok());
     }
 
     fn live() -> Live {
