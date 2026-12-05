@@ -63,6 +63,31 @@ fn header_names(block: &str) -> Option<Vec<String>> {
     Some(names.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect())
 }
 
+/// The first public name of each site the agent installed
+pub fn managed_sites(caddyfile: &str) -> Vec<String> {
+    caddy::top_level_blocks(caddyfile)
+        .into_iter()
+        .filter(|block| block.contains("# gryonixnexus:"))
+        .filter_map(header_names)
+        .filter_map(|names| names.into_iter().find(|name| !name.to_ascii_lowercase().ends_with(".local")))
+        .collect()
+}
+
+/// Each installed service with the names its sites answer to
+pub fn sites_by_service(caddyfile: &str) -> Vec<(String, Vec<String>)> {
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    for block in caddy::top_level_blocks(caddyfile) {
+        let Some(owner) = block.lines().find_map(|line| line.trim().strip_prefix("# gryonixnexus:")) else { continue };
+        let owner = owner.trim().to_string();
+        let names = header_names(block).unwrap_or_default();
+        match found.iter_mut().find(|(id, _)| *id == owner) {
+            Some((_, hosts)) => hosts.extend(names),
+            None => found.push((owner, names)),
+        }
+    }
+    found
+}
+
 /// Public sites paired with their .local names
 pub fn local_aliases(caddyfile: &str) -> Vec<(String, String)> {
     caddy::top_level_blocks(caddyfile)
@@ -137,6 +162,19 @@ mod tests {
         assert_eq!(alias_for("photos.home.local").as_deref(), Some("photos.local"));
         assert_eq!(alias_for("odio.local"), None);
         assert_eq!(alias_for("192.168.1.5"), None);
+    }
+
+    #[test]
+    fn sites_are_grouped_by_the_service_that_owns_them() {
+        let on = with_local_alias(FILE, "vault.example.com", true).unwrap();
+        let grouped = sites_by_service(&on);
+        assert_eq!(grouped, vec![("vaultwarden".to_string(), vec!["vault.example.com".to_string(), "vault.local".to_string()])]);
+    }
+
+    #[test]
+    fn only_sites_the_agent_installed_are_named() {
+        assert_eq!(managed_sites(FILE), ["vault.example.com"]);
+        assert_eq!(managed_sites(HOME), ["vault.home.lan"]);
     }
 
     #[test]

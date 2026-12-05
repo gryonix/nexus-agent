@@ -36,18 +36,7 @@ pub fn wake() {
     wake_signal().notify_one();
 }
 
-/// The private source address of the default route
-pub fn private_v4_from_route(text: &str) -> Option<Ipv4Addr> {
-    let mut words = text.split_whitespace();
-    while let Some(word) = words.next() {
-        if word == "src" {
-            return words.next()?.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_private);
-        }
-    }
-    None
-}
-
-/// The interface named in `ip route get`
+/// The interface named after `dev`
 fn device_from_route(text: &str) -> Option<String> {
     let mut words = text.split_whitespace();
     while let Some(word) = words.next() {
@@ -77,22 +66,38 @@ async fn output(program: &str, args: &[&str]) -> String {
     }
 }
 
+/// The interface of the main table's default route
+fn default_device(text: &str) -> Option<String> {
+    text.lines().find(|line| line.starts_with("default")).and_then(device_from_route)
+}
+
+/// The first private IPv4 in `ip -o -4 addr show`
+pub fn private_v4_from_addr(text: &str) -> Option<Ipv4Addr> {
+    text.split_whitespace()
+        .filter_map(|word| word.split('/').next()?.parse::<Ipv4Addr>().ok())
+        .find(Ipv4Addr::is_private)
+}
+
+/// The home interface and the server's address on it
+async fn home_link() -> Option<(String, Ipv4Addr)> {
+    let device = default_device(&output("ip", &["-4", "route", "show", "table", "main", "default"]).await)?;
+    let text = output("ip", &["-o", "-4", "addr", "show", "dev", &device, "scope", "global"]).await;
+    private_v4_from_addr(&text).map(|address| (device, address))
+}
+
 /// The server's private IPv4 on the home network
 pub async fn home_v4() -> Option<Ipv4Addr> {
-    private_v4_from_route(&output("ip", &["-4", "route", "get", "1.1.1.1"]).await)
+    home_link().await.map(|(_, address)| address)
 }
 
 /// The private addresses devices at home can ask
 pub async fn home_addresses() -> Vec<IpAddr> {
-    let route = output("ip", &["-4", "route", "get", "1.1.1.1"]).await;
-    let Some(v4) = private_v4_from_route(&route) else {
+    let Some((device, v4)) = home_link().await else {
         return Vec::new();
     };
+    let text = output("ip", &["-o", "-6", "addr", "show", "dev", &device, "scope", "global"]).await;
     let mut found = vec![IpAddr::V4(v4)];
-    if let Some(device) = device_from_route(&route) {
-        let text = output("ip", &["-o", "-6", "addr", "show", "dev", &device, "scope", "global"]).await;
-        found.extend(unique_local_v6(&text).into_iter().map(IpAddr::V6));
-    }
+    found.extend(unique_local_v6(&text).into_iter().map(IpAddr::V6));
     found
 }
 
@@ -189,13 +194,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_private_route_source_counts_as_home() {
-        let home = "1.1.1.1 via 192.168.178.1 dev enp3s0 src 192.168.178.100 uid 0 \n    cache \n";
-        assert_eq!(private_v4_from_route(home), Some(Ipv4Addr::new(192, 168, 178, 100)));
-        assert_eq!(device_from_route(home).as_deref(), Some("enp3s0"));
-        let vps = "1.1.1.1 via 203.0.113.1 dev eth0 src 203.0.113.7 uid 0\n";
-        assert_eq!(private_v4_from_route(vps), None);
-        assert_eq!(private_v4_from_route(""), None);
+    fn the_home_address_comes_from_the_main_default_route() {
+        let routes = "default via 192.168.178.1 dev enp3s0 proto dhcp src 192.168.178.100 metric 100\n";
+        assert_eq!(default_device(routes).as_deref(), Some("enp3s0"));
+        assert_eq!(default_device("10.8.0.0/24 dev wg0 scope link\n"), None);
+        let addr = "2: enp3s0    inet 192.168.178.100/24 brd 192.168.178.255 scope global dynamic enp3s0\n";
+        assert_eq!(private_v4_from_addr(addr), Some(Ipv4Addr::new(192, 168, 178, 100)));
+        let vps = "2: eth0    inet 203.0.113.7/24 brd 203.0.113.255 scope global eth0\n";
+        assert_eq!(private_v4_from_addr(vps), None);
     }
 
     #[test]

@@ -114,12 +114,8 @@ pub(crate) fn plan(live: &Live, old: Option<&Entry>, new: &Entry) -> Result<Plan
     if new.mode == Mode::HomeOnly {
         deny_vpn.extend(new.hosts.iter().cloned());
     }
-    let (alias_on, alias_off) = if new.mode.closed() {
-        let gone = old_hosts.iter().filter(|host| !new.hosts.contains(host)).cloned().collect();
-        (new.hosts.clone(), gone)
-    } else {
-        (Vec::new(), sorted(new.hosts.iter().chain(old_hosts).cloned().collect()))
-    };
+    let alias_on = if new.mode.closed() { new.hosts.clone() } else { Vec::new() };
+    let alias_off = Vec::new();
     Ok(Plan { guarded: sorted(guarded), deny_vpn: sorted(deny_vpn), ports, alias_on, alias_off })
 }
 
@@ -259,14 +255,16 @@ async fn apply(live: &Live, plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
-/// Closed sites that lost their .local name get it back
+/// Every site on a home server gets its .local name
 pub async fn heal_local_names() {
     let _turn = LOCK.lock().await;
     let Ok(live) = read_live().await else { return };
-    let missing: Vec<String> = read_entries()
+    let mut wanted: Vec<String> = read_entries().into_iter().filter(|entry| entry.mode.closed()).flat_map(|entry| entry.hosts).collect();
+    if crate::home_dns::home_v4().await.is_some() {
+        wanted.extend(local_alias::managed_sites(&crate::install::execute::current_caddyfile()));
+    }
+    let missing: Vec<String> = sorted(wanted)
         .into_iter()
-        .filter(|entry| entry.mode.closed())
-        .flat_map(|entry| entry.hosts)
         .filter(|host| local_alias::alias_for(host).is_some() && !live.aliased.contains(host))
         .collect();
     for host in &missing {
@@ -298,8 +296,34 @@ fn state_of(entries: &[Entry], live: &Live) -> pb::AccessState {
                     .collect(),
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let mut services = services;
+    services.extend(open_sites(entries, &caddyfile, &names));
     pb::AccessState { services }
+}
+
+/// Home names of the sites of open services
+fn open_sites(entries: &[Entry], caddyfile: &str, names: &[(String, String)]) -> Vec<pb::ServiceAccess> {
+    local_alias::sites_by_service(caddyfile)
+        .into_iter()
+        .filter(|(service, _)| !entries.iter().any(|entry| entry.service == *service))
+        .filter_map(|(service, hosts)| {
+            let local_names: Vec<pb::LocalAlias> = names
+                .iter()
+                .filter(|(host, _)| hosts.contains(host))
+                .map(|(host, alias)| pb::LocalAlias { host: host.clone(), alias: alias.clone() })
+                .collect();
+            (!local_names.is_empty()).then(|| pb::ServiceAccess {
+                service,
+                mode: Mode::Internet.to_pb() as i32,
+                hosts: Vec::new(),
+                ports: Vec::new(),
+                in_sync: true,
+                problems: Vec::new(),
+                local_names,
+            })
+        })
+        .collect()
 }
 
 fn reply(codec: Codec, state: &pb::AccessState) -> Resp {
@@ -394,18 +418,18 @@ mod tests {
         assert_eq!(planned.guarded, ["vault.example.net"]);
         assert_eq!(planned.deny_vpn, ["vault.example.net"]);
         assert_eq!(planned.ports, [Port::udp(51820)]);
-        assert_eq!(planned.alias_off, ["home.example.net"]);
+        assert!(planned.alias_off.is_empty(), "a home site keeps its name when opened");
         assert!(planned.alias_on.is_empty());
     }
 
     #[test]
-    fn a_host_dropped_from_a_closed_service_is_opened_and_loses_its_name() {
+    fn a_host_dropped_from_a_closed_service_is_opened_and_keeps_its_name() {
         let mut before = live();
         before.guarded = vec!["a.example.net".into(), "b.example.net".into()];
         let old = entry(Mode::HomeAndVpn, &["a.example.net", "b.example.net"], &[]);
         let planned = plan(&before, Some(&old), &entry(Mode::HomeAndVpn, &["a.example.net"], &[])).unwrap();
         assert_eq!(planned.guarded, ["a.example.net"]);
-        assert_eq!(planned.alias_off, ["b.example.net"]);
+        assert!(planned.alias_off.is_empty());
     }
 
     #[test]
