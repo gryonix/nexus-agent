@@ -4774,6 +4774,9 @@ pub fn occ_settings(input: &Input) -> Vec<(String, String)> {
         .enumerate()
         .map(|(index, name)| (format!("trusted_domains {}", index + 1), name.clone()))
         .collect();
+    for alias in local_trusted(input) {
+        settings.push((format!("trusted_domains {}", settings.len() + 1), alias));
+    }
     if input.local_only {
         settings.push((format!("trusted_domains {}", settings.len() + 1), "*".to_string()));
     } else {
@@ -4781,6 +4784,80 @@ pub fn occ_settings(input: &Input) -> Vec<(String, String)> {
     }
     settings.push(("overwrite.cli.url".to_string(), format!("https://{host}")));
     settings
+}
+
+/// Each served name's .local alias, for the trusted list
+fn local_trusted(input: &Input) -> Vec<String> {
+    let served = nextcloud::served_hostnames(input);
+    let mut found: Vec<String> = served
+        .iter()
+        .filter_map(|host| super::local_alias::alias_for(host).filter(|alias| super::local_alias::alias_on(host, None).as_ref() != Some(alias)))
+        .collect();
+    found.retain(|alias| !served.contains(alias));
+    found.dedup();
+    found
+}
+
+/// The trusted names missing, with the slots they take
+pub fn missing_trusted(wanted: &[String], current_json: &str) -> Vec<(String, String)> {
+    let current: serde_json::Value = serde_json::from_str(current_json.trim()).unwrap_or(serde_json::Value::Null);
+    let (listed, next): (Vec<String>, usize) = match &current {
+        serde_json::Value::Array(items) => {
+            (items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(), items.len())
+        }
+        serde_json::Value::Object(map) => (
+            map.values().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            map.keys().filter_map(|k| k.parse::<usize>().ok()).max().map_or(0, |top| top + 1),
+        ),
+        _ => (Vec::new(), 0),
+    };
+    if listed.iter().any(|name| name == "*") {
+        return Vec::new();
+    }
+    wanted
+        .iter()
+        .filter(|name| !listed.contains(name))
+        .enumerate()
+        .map(|(offset, name)| ((next + offset).to_string(), name.clone()))
+        .collect()
+}
+
+/// Lets Nextcloud answer on its home .local names
+pub async fn trust_local_names_in_nextcloud(caddyfile: &str) {
+    let wanted: Vec<String> = super::local_alias::sites_by_service(caddyfile)
+        .into_iter()
+        .filter(|(owner, _)| owner == nextcloud::SERVICE_ID)
+        .flat_map(|(_, names)| names)
+        .filter(|name| name.to_ascii_lowercase().ends_with(".local"))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let container = match run_docker_capture(
+        &compose_ps_id_args(nextcloud::COMPOSE_PROJECT, nextcloud::APP_SERVICE),
+        Duration::from_secs(OCC_CALL_TIMEOUT_SECS),
+    )
+    .await
+    {
+        Ok((true, out)) => out.lines().next().unwrap_or_default().trim().to_string(),
+        _ => return,
+    };
+    if container.is_empty() {
+        return;
+    }
+    let (ok, current) = occ(&container, &["config:system:get", "trusted_domains", "--output=json"]).await;
+    if !ok {
+        return;
+    }
+    for (slot, name) in missing_trusted(&wanted, &current) {
+        let value = format!("--value={name}");
+        let (ok, output) = occ(&container, &["config:system:set", "trusted_domains", &slot, &value]).await;
+        if ok {
+            tracing::info!(name, "Nextcloud now trusts the home name");
+        } else {
+            tracing::warn!(name, why = %why(&output), "Nextcloud did not take the home name");
+        }
+    }
 }
 
 pub const OCC_UPKEEP: &[&[&str]] = &[
@@ -10027,6 +10104,17 @@ mod tests {
         );
         assert_eq!(occ_deletions(&input), vec!["overwritehost", "overwriteprotocol"]);
         assert_eq!(occ_deletions(&Input::default()), vec!["overwritehost"]);
+    }
+
+    #[test]
+    fn home_names_join_the_trusted_list_after_the_last_slot() {
+        let wanted = vec!["files.alpha.local".to_string()];
+        let array = r#"["localhost","files.example.com"]"#;
+        assert_eq!(missing_trusted(&wanted, array), vec![("2".to_string(), "files.alpha.local".to_string())]);
+        let gaps = r#"{"0":"localhost","4":"files.example.com"}"#;
+        assert_eq!(missing_trusted(&wanted, gaps), vec![("5".to_string(), "files.alpha.local".to_string())]);
+        assert!(missing_trusted(&wanted, r#"["files.alpha.local"]"#).is_empty());
+        assert!(missing_trusted(&wanted, r#"["*"]"#).is_empty());
     }
 
     #[test]

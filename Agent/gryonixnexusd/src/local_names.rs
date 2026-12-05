@@ -114,6 +114,8 @@ pub fn spawn() {
         let mut state = Announcing { names: Vec::new(), children: Vec::new() };
         loop {
             crate::access::heal_local_names().await;
+            let caddyfile = crate::install::execute::current_caddyfile();
+            crate::install::execute::trust_local_names_in_nextcloud(&caddyfile).await;
             if let Err(why) = reconcile(&mut state).await {
                 tracing::warn!(%why, "could not announce the .local site names");
             }
