@@ -266,7 +266,9 @@ async fn open_mail_services() {
     for old in closed {
         let Ok(live) = read_live().await else { return };
         let open = Entry { mode: Mode::Internet, ..old.clone() };
-        let outcome = match plan(&live, Some(&old), &open) {
+        // The full lockdown closes websites, not mail ports
+        let ports_only = Live { guard_covers_all: false, ..live.clone() };
+        let outcome = match plan(&ports_only, Some(&old), &open) {
             Ok(planned) => apply(&live, &planned).await,
             Err(why) => Err(why),
         };
