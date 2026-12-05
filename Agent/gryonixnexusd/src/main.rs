@@ -78,6 +78,8 @@ mod state;
 mod uninstall;
 mod vpn_clients;
 mod vpn_dns;
+mod home_dns;
+mod local_names;
 mod vpn_dns_priority;
 mod vpn_dns_relay;
 mod vpn_state;
@@ -209,6 +211,8 @@ fn spawn_background_work(store: &Arc<Mutex<state::Store>>) {
     device_keys::spawn();
     panel_broker::spawn();
     vpn_dns::spawn();
+    home_dns::spawn();
+    local_names::spawn();
     setup_guard::spawn();
     tokio::spawn(async {
         loop {

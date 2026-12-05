@@ -250,10 +250,31 @@ async fn apply(live: &Live, plan: &Plan) -> Result<(), String> {
                 continue;
             }
             let edit = |existing: &str| local_alias::with_local_alias(existing, host, on);
-            let _ = crate::install::execute::apply_caddyfile_edit(edit).await;
+            if let Err(why) = crate::install::execute::apply_caddyfile_edit(edit).await {
+                tracing::warn!(%why, host, on, "could not change the site's .local name");
+            }
         }
     }
+    crate::local_names::wake();
     Ok(())
+}
+
+/// Closed sites that lost their .local name get it back
+pub async fn heal_local_names() {
+    let _turn = LOCK.lock().await;
+    let Ok(live) = read_live().await else { return };
+    let missing: Vec<String> = read_entries()
+        .into_iter()
+        .filter(|entry| entry.mode.closed())
+        .flat_map(|entry| entry.hosts)
+        .filter(|host| local_alias::alias_for(host).is_some() && !live.aliased.contains(host))
+        .collect();
+    for host in &missing {
+        let edit = |existing: &str| local_alias::with_local_alias(existing, host, true);
+        if let Err(why) = crate::install::execute::apply_caddyfile_edit(edit).await {
+            tracing::warn!(%why, host, "could not give the site its .local name back");
+        }
+    }
 }
 
 fn state_of(entries: &[Entry], live: &Live) -> pb::AccessState {

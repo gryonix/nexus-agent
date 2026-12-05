@@ -33,6 +33,11 @@ fn read() -> BTreeMap<String, String> {
     parse(&std::fs::read_to_string(crate::util::state_dir().join(FILE)).unwrap_or_default())
 }
 
+/// The value last applied for a key
+pub fn stored(key: &str) -> Option<String> {
+    read().remove(key)
+}
+
 /// The service's own settings laid over the stored ones
 fn merged(mut stored: BTreeMap<String, String>, label: &str, applied: &BTreeMap<String, String>)
     -> BTreeMap<String, String> {

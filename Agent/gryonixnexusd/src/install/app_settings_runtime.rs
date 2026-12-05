@@ -52,6 +52,7 @@ pub const SPECS: &[Spec] = &[
     switch("adguard_parental_control", "false"),
     switch("adguard_safe_search", "false"),
     switch("adguard_query_log", "true"),
+    switch("adguard_home_dns", "false"),
     switch("jellyfin_quick_connect", "true"),
 ];
 

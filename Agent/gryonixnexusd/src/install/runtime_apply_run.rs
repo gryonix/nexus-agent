@@ -112,6 +112,7 @@ fn adguard_from_files(dir: &str) -> Option<(String, String)> {
 }
 
 pub async fn adguard(input: &Input, store: &Arc<Mutex<Store>>, sink: &EventSink) {
+    home_dns_step(input, sink).await;
     let changes = cmds::adguard_changes(input);
     if changes.is_empty() {
         return;
@@ -121,6 +122,19 @@ pub async fn adguard(input: &Input, store: &Arc<Mutex<Store>>, sink: &EventSink)
     };
     let outcome = retrying(TRIES, || adguard_apply(&auth, &changes)).await;
     report(sink, "AdGuard Home", outcome).await;
+}
+
+/// Says where devices at home find the resolver
+async fn home_dns_step(input: &Input, sink: &EventSink) {
+    crate::home_dns::wake();
+    if super::app_settings::value(input, crate::home_dns::KEY) != "true" {
+        return;
+    }
+    let line = match crate::home_dns::home_v4().await {
+        Some(address) => format!("AdGuard Home answers DNS for the home network at {address}; enter it as the local DNS server in your router"),
+        None => "AdGuard Home: this server has no private home address, so it does not answer DNS for a home network".to_string(),
+    };
+    let _ = sink.step(line).await;
 }
 
 async fn adguard_send(auth: &str, method: &'static str, path: &str, body: Option<String>) -> Result<String, Refusal> {

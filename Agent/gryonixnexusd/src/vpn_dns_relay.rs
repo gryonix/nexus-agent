@@ -131,11 +131,14 @@ impl Resolvers {
     }
 }
 
-/// Containers, the tunnel and loopback only; never the internet
+/// Containers, the tunnel, home and loopback; never the internet
 pub fn allowed(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| allowed(IpAddr::V4(v4))),
+        IpAddr::V6(v6) => {
+            let home = (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80;
+            home || v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| allowed(IpAddr::V4(v4)))
+        }
     }
 }
 
@@ -357,7 +360,7 @@ mod tests {
 
     #[test]
     fn only_private_and_loopback_sources_are_served() {
-        for ok in ["172.18.0.2", "192.168.1.5", "10.9.0.3", "10.8.0.1", "127.0.0.1", "::1", "::ffff:172.17.0.4"] {
+        for ok in ["172.18.0.2", "192.168.1.5", "10.9.0.3", "10.8.0.1", "127.0.0.1", "::1", "::ffff:172.17.0.4", "fda5::1", "fe80::1"] {
             assert!(allowed(ok.parse().unwrap()), "{ok}");
         }
         for no in ["203.0.113.7", "198.51.100.1", "2001:db8::1", "::ffff:203.0.113.7", "100.64.0.1"] {
