@@ -233,6 +233,21 @@ async fn read_live() -> Result<Live, String> {
     })
 }
 
+/// Opens port 25 again where an older agent kept it home
+pub async fn release_mail_delivery() {
+    let _turn = LOCK.lock().await;
+    let path = crate::install::firewall::drop_in_path(home_only_ports::LABEL);
+    let live = home_only_ports::installed(&std::fs::read_to_string(path).unwrap_or_default());
+    if !live.contains(&home_only_ports::MAIL_DELIVERY) {
+        return;
+    }
+    let kept: Vec<_> = live.into_iter().filter(|port| *port != home_only_ports::MAIL_DELIVERY).collect();
+    match crate::exposure::apply_home_only_ports(&kept).await {
+        Ok(()) => tracing::info!("port 25 is open again, so mail from other servers arrives"),
+        Err(why) => tracing::warn!(%why, "could not open port 25 again"),
+    }
+}
+
 async fn apply(live: &Live, plan: &Plan) -> Result<(), String> {
     if !live.guard_covers_all && (plan.guarded != live.guarded || plan.deny_vpn != live.deny_vpn) {
         crate::lockdown::guard_only(&plan.guarded, &plan.deny_vpn).await?;

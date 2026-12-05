@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "gryonixnexusd"
-version = "26.12.8-6"
+version = "26.12.8-7"
 dependencies = [
  "anyhow",
  "base64",

@@ -17,8 +17,9 @@ fn port_set(ports: &[Port], proto: Proto) -> Option<String> {
 
 /// The drop-in text; empty without ports
 pub fn rules(ports: &[Port]) -> String {
+    let ports: Vec<Port> = ports.iter().copied().filter(|port| *port != MAIL_DELIVERY).collect();
     let sets: Vec<(Proto, String)> =
-        [Proto::Tcp, Proto::Udp].into_iter().filter_map(|proto| port_set(ports, proto).map(|set| (proto, set))).collect();
+        [Proto::Tcp, Proto::Udp].into_iter().filter_map(|proto| port_set(&ports, proto).map(|set| (proto, set))).collect();
     if sets.is_empty() {
         return String::new();
     }
@@ -62,11 +63,10 @@ pub fn installed(text: &str) -> Vec<Port> {
     found
 }
 
-/// Ports from the request, refusing unknown protocols
-/// Mail from other servers arrives here; closing it loses mail
+/// Other servers deliver mail here, so it stays open
 pub const MAIL_DELIVERY: Port = Port::tcp(25);
 
-/// Requested ports, minus the one mail delivery needs
+/// Requested ports, refusing unknown protocols, never port 25
 pub fn parse(ports: &[(String, u32)]) -> Result<Vec<Port>, String> {
     let parsed: Result<Vec<Port>, String> = ports
         .iter()
@@ -90,6 +90,7 @@ mod tests {
     fn mail_delivery_is_never_kept_home() {
         let ports = parse(&[("tcp".into(), 25), ("tcp".into(), 993)]).unwrap();
         assert_eq!(ports, vec![Port::tcp(993)]);
+        assert!(!rules(&[Port::tcp(25), Port::tcp(993)]).contains("{ 25"));
     }
 
     #[test]

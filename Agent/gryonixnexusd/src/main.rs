@@ -213,6 +213,7 @@ fn spawn_background_work(store: &Arc<Mutex<state::Store>>) {
     vpn_dns::spawn();
     home_dns::spawn();
     local_names::spawn();
+    tokio::spawn(access::release_mail_delivery());
     setup_guard::spawn();
     tokio::spawn(async {
         loop {
