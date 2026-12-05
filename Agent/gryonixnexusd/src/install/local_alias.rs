@@ -2,19 +2,49 @@
 
 use super::caddy;
 
-/// The .local name a site gets beside its own
-pub fn alias_for(host: &str) -> Option<String> {
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return None;
-    }
-    let label = host.split('.').next()?.to_ascii_lowercase();
-    let valid = !label.is_empty()
+fn valid_label(label: &str) -> bool {
+    !label.is_empty()
         && label.len() <= 63
         && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
         && !label.starts_with('-')
-        && !label.ends_with('-');
-    let alias = format!("{label}.local");
-    (valid && !host.eq_ignore_ascii_case(&alias)).then_some(alias)
+        && !label.ends_with('-')
+}
+
+/// This machine's name as one label, if it makes one
+fn machine() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let text = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let label = text.trim().split('.').next()?.to_ascii_lowercase();
+    valid_label(&label).then_some(label)
+}
+
+/// The .local name on a given machine, `<label>.<machine>.local`
+pub fn alias_on(host: &str, machine: Option<&str>) -> Option<String> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let lower = host.to_ascii_lowercase();
+    let label = lower.split('.').next()?;
+    if !valid_label(label) || (lower.ends_with(".local") && lower.split('.').count() == 2) {
+        return None;
+    }
+    let alias = match machine {
+        Some(machine) => format!("{label}.{machine}.local"),
+        None => format!("{label}.local"),
+    };
+    (lower != alias).then_some(alias)
+}
+
+/// The .local name a site gets beside its own
+pub fn alias_for(host: &str) -> Option<String> {
+    alias_on(host, machine().as_deref())
+}
+
+/// The name without the machine, which gets removed
+fn short_alias(host: &str) -> Option<String> {
+    alias_on(host, None)
 }
 
 /// Whether a listed name is the .local name of another
@@ -62,7 +92,8 @@ pub fn with_local_alias(caddyfile: &str, host: &str, on: bool) -> Result<String,
         return Err(format!("{alias} is already used by another site"));
     }
     let mut names = header_names(block).unwrap_or_default();
-    names.retain(|name| name != &alias);
+    let short = short_alias(host);
+    names.retain(|name| name != &alias && Some(name) != short.as_ref());
     if on {
         names.push(alias);
     }
@@ -106,6 +137,22 @@ mod tests {
         assert_eq!(alias_for("photos.home.local").as_deref(), Some("photos.local"));
         assert_eq!(alias_for("odio.local"), None);
         assert_eq!(alias_for("192.168.1.5"), None);
+    }
+
+    #[test]
+    fn the_machine_name_keeps_two_servers_apart() {
+        assert_eq!(alias_on("files.example.com", Some("alpha")).as_deref(), Some("files.alpha.local"));
+        assert_eq!(alias_on("files.example.com", Some("beta")).as_deref(), Some("files.beta.local"));
+        assert_eq!(alias_on("odio.local", Some("alpha")), None);
+        assert_eq!(alias_on("files.alpha.local", Some("alpha")), None);
+    }
+
+    #[test]
+    fn the_name_without_the_machine_is_replaced() {
+        let old = FILE.replace("vault.example.com {", "vault.example.com, vault.local {");
+        let header = |file: &str| file.lines().find(|line| line.starts_with("vault.example.com")).unwrap().to_string();
+        assert_eq!(header(&with_local_alias(&old, "vault.example.com", true).unwrap()), "vault.example.com, vault.local {");
+        assert_eq!(header(&with_local_alias(&old, "vault.example.com", false).unwrap()), "vault.example.com {");
     }
 
     const HOME: &str = "{\n    email a@b.c\n}\n\nvault.home.lan {\n    # gryonixnexus: vaultwarden\n    tls internal\n    reverse_proxy 127.0.0.1:8082\n}\n\ncloud.home.local {\n    # gryonixnexus: nextcloud\n    tls internal\n    reverse_proxy 127.0.0.1:8080\n}\n\nodio.local {\n    tls internal\n}\n";

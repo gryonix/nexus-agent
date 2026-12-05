@@ -200,9 +200,9 @@ mod tests {
 
     #[test]
     fn only_unique_local_v6_is_taken() {
-        let text = "2: enp3s0    inet6 fda5:8b43:b071:0:1::100/64 scope global dynamic\n\
+        let text = "2: enp3s0    inet6 fd12:3456:789a:0:1::100/64 scope global dynamic\n\
                     2: enp3s0    inet6 2a02:8070:1:2::100/64 scope global dynamic\n";
-        assert_eq!(unique_local_v6(text), vec!["fda5:8b43:b071:0:1::100".parse::<Ipv6Addr>().unwrap()]);
+        assert_eq!(unique_local_v6(text), vec!["fd12:3456:789a:0:1::100".parse::<Ipv6Addr>().unwrap()]);
     }
 
     #[test]

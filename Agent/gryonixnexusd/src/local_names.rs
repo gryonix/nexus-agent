@@ -53,20 +53,27 @@ async fn ensure_publisher() -> bool {
 
 struct Announcing {
     names: Vec<(String, Ipv4Addr)>,
-    children: Vec<Child>,
+    children: Vec<Option<Child>>,
 }
 
 impl Announcing {
     fn stop(&mut self) {
-        for child in &mut self.children {
+        for child in self.children.iter_mut().flatten() {
             let _ = child.start_kill();
         }
         self.children.clear();
         self.names.clear();
     }
 
-    fn all_alive(&mut self) -> bool {
-        self.children.iter_mut().all(|child| matches!(child.try_wait(), Ok(None)))
+    /// Starts again only the names whose announcement ended
+    fn revive(&mut self) {
+        for ((name, address), slot) in self.names.iter().zip(self.children.iter_mut()) {
+            let alive = slot.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+            if !alive {
+                tracing::warn!(name, "the .local name was not held, announcing it again");
+                *slot = announce(name, *address).ok();
+            }
+        }
     }
 }
 
@@ -85,7 +92,8 @@ async fn reconcile(state: &mut Announcing) -> Result<(), String> {
         Some(address) => names_for(&caddyfile, address),
         None => Vec::new(),
     };
-    if wanted == state.names && state.all_alive() {
+    if wanted == state.names {
+        state.revive();
         return Ok(());
     }
     state.stop();
@@ -95,12 +103,7 @@ async fn reconcile(state: &mut Announcing) -> Result<(), String> {
     if !ensure_publisher().await {
         return Err("avahi-publish is missing and could not be installed".to_string());
     }
-    for (name, address) in &wanted {
-        match announce(name, *address) {
-            Ok(child) => state.children.push(child),
-            Err(err) => tracing::warn!(%err, name, "could not announce the .local name"),
-        }
-    }
+    state.children = wanted.iter().map(|(name, address)| announce(name, *address).ok()).collect();
     state.names = wanted;
     Ok(())
 }
