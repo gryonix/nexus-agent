@@ -436,14 +436,22 @@ fn is_package_welcome_site(block: &str) -> bool {
     header.is_some_and(|line| line.starts_with(":80") && line.ends_with('{')) && block.contains("/usr/share/caddy")
 }
 
+/// Whether a block lists our names, home .local names aside
+fn has_own_names(block: &str, names: &[String]) -> bool {
+    let listed: Vec<String> = header_names(block)
+        .into_iter()
+        .filter(|name| !name.to_ascii_lowercase().ends_with(".local") || names.contains(name))
+        .collect();
+    listed.len() == names.len() && listed.iter().zip(names).all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
 pub fn conflicting_names(existing: &str, new_site_names: &[String], owner: &str) -> Vec<String> {
-    let own_header = format!("{} {{", new_site_names.join(", "));
     let others: String = top_level_blocks(existing)
         .into_iter()
         .map(str::trim)
         .filter(|block| !block.is_empty())
         .filter(|block| {
-            if !block.starts_with(&own_header) {
+            if !has_own_names(block, new_site_names) {
                 return true;
             }
             matches!(owner_of(block), Some(other) if !same_owner(&other, owner))
@@ -817,6 +825,13 @@ mod tests {
             conflicting_names(&two_site_file_without_owners(),
                               &["cloud.example.com".to_string()], "immich").is_empty()
         );
+    }
+
+    #[test]
+    fn a_home_name_added_to_our_block_keeps_it_ours() {
+        let file = two_site_file().replace("dns.example.com {", "dns.example.com, dns.alpha.local {");
+        assert!(conflicting_names(&file, &["dns.example.com".to_string()], "adguard-home").is_empty());
+        assert_eq!(conflicting_names(&file, &["dns.example.com".to_string()], "immich"), vec!["dns.example.com".to_string()]);
     }
 
     #[test]
