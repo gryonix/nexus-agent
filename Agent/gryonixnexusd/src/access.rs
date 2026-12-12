@@ -193,7 +193,7 @@ fn invalid(why: &str) -> Resp {
 }
 
 /// Mail services other servers must always reach
-const MAIL_SERVICES: [&str; 3] = ["mailcow", "docker-mailserver", "mailu"];
+const MAIL_SERVICES: [&str; 4] = ["mailcow", "docker-mailserver", "mailu", "stalwart"];
 
 fn is_mail(service: &str) -> bool {
     MAIL_SERVICES.contains(&service)

@@ -36,6 +36,7 @@ pub const CATALOG_ORDER: &[&str] = &[
     "mailcow",
     "mailu",
     "docker-mailserver",
+    "stalwart",
     "vaultwarden",
     "psono",
     "passbolt",

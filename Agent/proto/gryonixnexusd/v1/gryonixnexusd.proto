@@ -1351,8 +1351,10 @@ service Jobs {
 }
 
 
-// Mailboxes of the docker-mailserver engine — the one service in the catalog
-// with no web admin of its own, which is why the app IS its admin surface.
+// Mailboxes of the mail engine installed on this host. They began with
+// docker-mailserver — the one service in the catalog with no web admin of its
+// own, which is why the app IS its admin surface — and mailcow, Mailu and
+// Stalwart answer the same four verbs through their own interfaces.
 //
 // Four typed verbs, all UNARY, and that is a deliberate difference from
 // ControlService's stream. A power action on a twenty-container stack takes
@@ -1370,8 +1372,8 @@ service Mail {
   rpc SetMailboxPassword(SetMailboxPasswordRequest) returns (MailboxList);
 }
 
-// DKIM records for the mail engine installed on this host (mailcow, Mailu, or
-// docker-mailserver — the catalog's exclusive mail category guarantees at most
+// DKIM records for the mail engine installed on this host (mailcow, Mailu,
+// docker-mailserver, or Stalwart — the catalog's exclusive mail category guarantees at most
 // one is ever present). Read-only and unary, the same reasoning as
 // MetricsHistory: a DKIM key does not change while this call runs, so there is
 // nothing to stream and the call belongs under the channel gate with the other
@@ -3023,6 +3025,11 @@ message InstallServiceRequest {
   // protocol — every UDP forward this project has comes from one.
   repeated uint32 relay_forwarded_udp_ports = 16;
 
+  // Install the service as a trial next to the one it will replace: no public
+  // ports, no web address, reachable only from this host. Only a mail engine
+  // can be installed this way; it is what a mail migration copies into.
+  bool staging = 17;
+
   // The app's OWN public key, so the uninstall wrapper this call writes can
   // take it back at erase time.
   //
@@ -3685,7 +3692,11 @@ message SetMailboxPasswordRequest {
 
 // ─────────────────────────── DKIM types ───────────────────────────
 
-message GetDkimRecordsRequest {}
+message GetDkimRecordsRequest {
+  // Which mail engine to read; empty means the one currently serving mail.
+  // A migration names the incoming engine to publish its records early.
+  string service_id = 1;
+}
 
 message DkimRecord {
   // "dkim._domainkey.example.com" — already the full DNS record name, exactly
@@ -4783,4 +4794,100 @@ message SetServiceUserQuotaRequest {
 message SetServiceAdminTokenRequest {
   string service_id = 1;
   string token = 2;
+}
+
+// ─────────────────────────── Mail migration ───────────────────────────
+
+// Moving the mail of one engine to another on this host. The new engine is
+// installed first as a trial (InstallServiceRequest.staging), then the mailboxes
+// are created in it with new passwords, the mail is copied over, and only
+// FINALIZE opens its ports and closes the old engine's. The old engine keeps
+// its data until the owner removes it, so ROLLBACK stays possible.
+service MailMigration {
+  rpc GetMailMigration(GetMailMigrationRequest) returns (MailMigrationState);
+  rpc RunMailMigration(RunMailMigrationRequest) returns (stream MailMigrationEvent);
+  // The passwords of the new mailboxes; the app shows them to the owner.
+  rpc TakeMailMigrationPasswords(TakeMailMigrationPasswordsRequest) returns (MailMigrationPasswords);
+}
+
+enum MailMigrationStep {
+  MAIL_MIGRATION_STEP_UNSPECIFIED = 0;
+  // Create the domains and mailboxes in the trial engine.
+  MAIL_MIGRATION_STEP_START = 1;
+  // Copy the mail (safe to repeat; only what is missing is copied).
+  MAIL_MIGRATION_STEP_COPY = 2;
+  // Copy the last mail, switch the ports and the web address over.
+  MAIL_MIGRATION_STEP_FINALIZE = 3;
+  // Switch back to the old engine.
+  MAIL_MIGRATION_STEP_ROLLBACK = 4;
+  // Drop the migration before it was finalized.
+  MAIL_MIGRATION_STEP_ABANDON = 5;
+}
+
+enum MailMigrationStage {
+  MAIL_MIGRATION_STAGE_UNSPECIFIED = 0;
+  // No migration is recorded.
+  MAIL_MIGRATION_STAGE_IDLE = 1;
+  // Mailboxes exist in the new engine; the mail is not yet verified there.
+  MAIL_MIGRATION_STAGE_STARTED = 2;
+  // Every mailbox was copied and its message counts match.
+  MAIL_MIGRATION_STAGE_COPIED = 3;
+  // The new engine serves mail; the old one is stopped but not removed.
+  MAIL_MIGRATION_STAGE_FINALIZED = 4;
+}
+
+message GetMailMigrationRequest {}
+
+message RunMailMigrationRequest {
+  MailMigrationStep step = 1;
+  // START only: the engines being moved between.
+  string from_service_id = 2;
+  string to_service_id = 3;
+}
+
+message MailMigrationMailbox {
+  string address = 1;
+  // Messages found in the old engine, and messages now in the new one.
+  uint64 source_messages = 2;
+  uint64 copied_messages = 3;
+  // True when the last copy of this mailbox matched without failures.
+  bool verified = 4;
+  // What went wrong, empty when nothing did.
+  string detail = 5;
+}
+
+message MailMigrationState {
+  MailMigrationStage stage = 1;
+  string from_service_id = 2;
+  string to_service_id = 3;
+  repeated MailMigrationMailbox mailboxes = 4;
+  // The owner has been shown the new passwords; FINALIZE needs this.
+  bool passwords_seen = 5;
+  int64 updated_unix = 6;
+  // The old engine still holds its data and can be rolled back to.
+  bool can_roll_back = 7;
+}
+
+message MailMigrationEvent {
+  string job_id = 1;
+  ServiceOperationPhase phase = 2;
+  string stream = 3;
+  string text = 4;
+  // Progress of the mailbox being copied.
+  string mailbox = 5;
+  uint64 done = 6;
+  uint64 total = 7;
+  // Set on the COMPLETED event.
+  MailMigrationState state = 8;
+}
+
+message TakeMailMigrationPasswordsRequest {}
+
+message MailMigrationPassword {
+  string address = 1;
+  string password = 2;
+}
+
+message MailMigrationPasswords {
+  repeated MailMigrationPassword passwords = 1;
 }

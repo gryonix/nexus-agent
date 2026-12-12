@@ -37,6 +37,7 @@ mod jobs;
 mod language;
 mod lockdown;
 mod mailbox;
+mod mail_migration;
 mod native;
 mod security;
 /// Dynamic DNS — the host keeps its own A records current

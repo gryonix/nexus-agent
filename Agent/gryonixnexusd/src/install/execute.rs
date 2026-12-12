@@ -63,6 +63,7 @@ use super::minecraft;
 use super::mail::dockermailserver as dms;
 use super::mail::mailcow;
 use super::mail::mailu;
+use super::mail::stalwart;
 use super::nextcloud;
 use super::passbolt;
 use super::photoprism;
@@ -128,6 +129,7 @@ const IMPLEMENTED_SERVICE_IDS: &[&str] = &[
     "crafty-controller",
     "mailcow",
     "mailu",
+    "stalwart",
     "nextcloud",
     "passbolt",
     "photoprism",
@@ -195,6 +197,10 @@ const OPENSSL_TIMEOUT_SECS: u64 = 120;
 const CERT_SYNC_RUN_TIMEOUT_SECS: u64 = 120;
 const DMS_FIREWALL_LABEL: &str = "docker-mailserver";
 const MAILU_FIREWALL_LABEL: &str = "mailu";
+const STALWART_FIREWALL_LABEL: &str = "stalwart";
+/// First start downloads the web UI before answering
+const STALWART_READY_DEADLINE_SECS: u64 = 300;
+const STALWART_HTTP_TIMEOUT_SECS: u64 = 30;
 const MAILCOW_FIREWALL_LABEL: &str = "mailcow";
 
 const MAILU_READY_DEADLINE_SECS: u64 = 300;
@@ -1043,6 +1049,7 @@ fn compose_project(label: &str) -> &'static str {
         "immich" => immich::COMPOSE_PROJECT,
         "mailcow" => mailcow::COMPOSE_PROJECT,
         "mailu" => mailu::COMPOSE_PROJECT,
+        "stalwart" => stalwart::COMPOSE_PROJECT,
         "nextcloud" => nextcloud::COMPOSE_PROJECT,
         "jellyfin" => jellyfin::COMPOSE_PROJECT,
         "home-assistant" => home_assistant::COMPOSE_PROJECT,
@@ -1077,8 +1084,8 @@ fn compose_project(label: &str) -> &'static str {
     }
 }
 
-const REQUIRES_PUBLIC_DOMAIN: [&str; 4] =
-    ["mailcow", "mailu", "docker-mailserver", "headscale"];
+const REQUIRES_PUBLIC_DOMAIN: [&str; 5] =
+    ["mailcow", "mailu", "stalwart", "docker-mailserver", "headscale"];
 
 /// The same ceiling `MailInputValidator.maxAdditionalDomains` applies.
 const MAX_ADDITIONAL_DOMAINS: usize = 9;
@@ -1141,6 +1148,12 @@ fn build_input(req: &pb::InstallServiceRequest) -> Result<Input, String> {
         ..Input::default()
     };
     apply_paths(&mut input, req)?;
+    if req.staging {
+        if req.service_id != "stalwart" {
+            return Err("only Stalwart can be installed as a trial beside another mail engine".to_string());
+        }
+        input.stalwart_staging = true;
+    }
     apply_usb_device(&mut input, req)?;
     apply_shairport(&mut input, req);
     apply_texts(&mut input, req);
@@ -1231,6 +1244,7 @@ fn apply_paths(input: &mut Input, req: &pb::InstallServiceRequest) -> Result<(),
         ("mailcow_path", &mut input.mailcow_path),
         ("docker_mailserver_path", &mut input.docker_mailserver_path),
         ("mailu_path", &mut input.mailu_path),
+        ("stalwart_path", &mut input.stalwart_path),
     ];
     for (key, slot) in slots {
         *slot = setting_or(req, key, slot);
@@ -1463,6 +1477,8 @@ fn compose_text_of(label: &str, input: &Input) -> Option<String> {
         "minecraft-bedrock" => Some(minecraft::bedrock_compose_contents(input)),
         "crafty-controller" => Some(crafty::compose_contents(input)),
         "mailu" => Some(mailu::compose_contents(input)),
+        "stalwart" if input.stalwart_staging => Some(stalwart::staging_compose_contents(input, false)),
+        "stalwart" => Some(stalwart::compose_contents(input, false)),
         "nextcloud" => Some(nextcloud::compose_contents(input)),
         "passbolt" => Some(passbolt::compose_contents(input)),
         "photoprism" => Some(photoprism::compose_contents(input)),
@@ -1475,11 +1491,18 @@ fn compose_text_of(label: &str, input: &Input) -> Option<String> {
     }
 }
 
+/// The mail ports an engine's own install opens
+pub(crate) fn mail_engine_ports(label: &str) -> Vec<firewall::Port> {
+    published_public_ports(label, &Input::default(), &[])
+}
+
 fn published_public_ports(label: &str, input: &Input, protocols: &[panel::Protocol]) -> Vec<firewall::Port> {
     match label {
         "vpn" => protocols.iter().flat_map(|protocol| protocol.firewall_ports(input)).collect(),
         "docker-mailserver" => mail_firewall_ports(&dms::firewall_ports()),
         "mailu" => mail_firewall_ports(&mailu::firewall_ports()),
+        "stalwart" if input.stalwart_staging => Vec::new(),
+        "stalwart" => mail_firewall_ports(&stalwart::firewall_ports()),
         "mailcow" => mail_firewall_ports(&mailcow::firewall_ports()),
         "forgejo" => forgejo::ssh_port(input).map(|port| vec![firewall::Port::tcp(port)]).unwrap_or_default(),
         "gitlab" => gitlab::ssh_port(input).map(|port| vec![firewall::Port::tcp(port)]).unwrap_or_default(),
@@ -1667,7 +1690,7 @@ async fn refuse_conflicts(
         return Err(Rejection::PortsInUse(conflicts));
     }
 
-    let taken = site_name_conflicts(label, input);
+    let taken = if input.stalwart_staging { Vec::new() } else { site_name_conflicts(label, input) };
     if !taken.is_empty() {
         return Err(Rejection::SiteNameTaken(taken));
     }
@@ -1942,6 +1965,7 @@ async fn dispatch_install_1(
         "docker-mailserver" => Some(install_docker_mailserver_steps(input, sink).await),
         "mailcow" => Some(install_mailcow_steps(input, sink).await),
         "mailu" => Some(install_mailu_steps(input, sink).await),
+        "stalwart" => Some(install_stalwart_steps(input, sink).await),
         "forgejo" => Some(install_forgejo_steps(input, sink).await),
         "gitlab" => Some(install_gitlab_steps(input, sink).await),
         "immich" => Some(install_immich_steps(input, sink).await),
@@ -2147,6 +2171,7 @@ fn install_request_of(req: &pb::ProvisionHostRequest) -> pb::InstallServiceReque
         relay_forwarded_udp_ports: req.relay_forwarded_udp_ports.clone(),
         home_wg_address: req.home_wg_address.clone(),
         dashboard_public_key: req.dashboard_public_key.clone(),
+        staging: false,
     }
 }
 
@@ -5613,6 +5638,206 @@ async fn install_mailu_steps(input: &Input, sink: &EventSink) -> Result<(), Stri
     Ok(())
 }
 
+// ─────────────────────────── Stalwart ───────────────────────────
+
+/// One JMAP call; login and body travel on curl's stdin
+async fn stalwart_jmap(user: &str, password: &str, body: &str) -> Result<String, String> {
+    let args: Vec<String> = ["-sS", "--max-time", &STALWART_HTTP_TIMEOUT_SECS.to_string(), "-w", "\nHTTPSTATUS:%{http_code}", "-K", "-"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect();
+    let output = tokio::time::timeout(
+        Duration::from_secs(STALWART_HTTP_TIMEOUT_SECS + 5),
+        curl_with_stdin(&args, &stalwart::curl_config(user, password, body)),
+    )
+    .await
+    .map_err(|_| "curl timed out".to_string())?
+    .map_err(|err| format!("could not run curl: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("curl exited {}: {}", output.status.code().unwrap_or(-1), bounded(&String::from_utf8_lossy(&output.stderr), 300)));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let marker = "\nHTTPSTATUS:";
+    let at = text.rfind(marker).ok_or("curl did not report a status code")?;
+    let code: u16 = text[at + marker.len()..].trim().parse().unwrap_or(0);
+    if code != 200 {
+        return Err(format!("Stalwart answered HTTP {code}: {}", bounded(&text[..at], 300)));
+    }
+    Ok(text[..at].to_string())
+}
+
+/// Polls the health endpoint until it answers 200
+async fn stalwart_wait_ready(sink: &EventSink, what: &str) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(STALWART_READY_DEADLINE_SECS);
+    let args: Vec<String> = ["-s", "-o", "/dev/null", "--max-time", "5", "-w", "%{http_code}", stalwart::READY_URL]
+        .iter()
+        .map(|part| part.to_string())
+        .collect();
+    let mut attempt = 0u32;
+    loop {
+        let code = match curl_with_stdin(&args, "").await {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            Err(err) => format!("curl: {err}"),
+        };
+        if code == "200" {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Stalwart never answered {what} (last answer: {code})"));
+        }
+        attempt += 1;
+        if attempt % READY_HEARTBEAT_EVERY == 0 {
+            let _ = sink.step(format!("Stalwart: waiting for the server to answer ({code})")).await;
+        }
+        tokio::time::sleep(Duration::from_secs(READY_POLL_INTERVAL_SECS)).await;
+    }
+}
+
+async fn install_stalwart_steps(input: &Input, sink: &EventSink) -> Result<(), String> {
+    let dir = PathBuf::from(&input.stalwart_path);
+
+    let _ = sink.step("creating service directories").await;
+    create_dir_with_mode(&dir, 0o755).map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+    for path in stalwart::owned_directories(input) {
+        create_dir_owned_by_user(&PathBuf::from(&path), 0o700, stalwart::DATA_OWNER, stalwart::DATA_OWNER)
+            .map_err(|err| format!("could not create {path}: {err}"))?;
+    }
+    for path in stalwart::private_directories(input) {
+        create_dir_with_mode(&PathBuf::from(&path), 0o700).map_err(|err| format!("could not create {path}: {err}"))?;
+    }
+
+    let compose_path = dir.join("docker-compose.yml");
+    let admin_path = PathBuf::from(stalwart::admin_file_path(input));
+    let env_path = PathBuf::from(stalwart::bootstrap_env_path(input));
+    // No saved administrator login means a first install
+    let first_run = !is_nonempty_file(&admin_path);
+
+    if first_run {
+        let password = random_hex(16)?;
+        crate::util::write_file_atomic(&env_path, stalwart::bootstrap_env_contents(&password).as_bytes(), 0o600)
+            .map_err(|err| format!("could not write {}: {err}", env_path.display()))?;
+    }
+    write_managed_text(&compose_path, stalwart_compose(input, first_run))
+        .map_err(|err| format!("could not write {}: {err}", compose_path.display()))?;
+
+    let _ = sink.step("pulling the Stalwart image").await;
+    run_docker_streaming(&compose_pull_args(stalwart::COMPOSE_PROJECT, &dir), sink).await?;
+    let _ = sink.step("starting Stalwart").await;
+    compose_up(stalwart::COMPOSE_PROJECT, &dir, sink).await?;
+    stalwart_wait_ready(sink, "after the first start").await?;
+
+    if first_run {
+        configure_stalwart(input, &dir, &admin_path, &env_path, sink).await?;
+    }
+
+    if input.stalwart_staging {
+        return finish_stalwart_staging(input, &dir, sink).await;
+    }
+    open_mail_firewall_ports(STALWART_FIREWALL_LABEL, &stalwart::firewall_ports(), sink).await?;
+
+    install_cert_sync_unit(&stalwart_cert_sync_files(input), stalwart::CERT_SYNC_SCRIPT_PATH, stalwart::CERT_SYNC_UNIT, sink)
+        .await?;
+    write_managed_files(&stalwart_management_files(input))?;
+
+    write_caddy_site(&stalwart::caddy_site_names(input), &stalwart::caddy_site(input))?;
+    reload_caddy(sink).await?;
+
+    Ok(())
+}
+
+/// Answers the setup wizard, then drops the recovery admin
+async fn configure_stalwart(input: &Input, dir: &Path, admin_path: &Path, env_path: &Path, sink: &EventSink) -> Result<(), String> {
+    let recovery = std::fs::read_to_string(env_path)
+        .ok()
+        .and_then(|text| text.trim().strip_prefix("STALWART_RECOVERY_ADMIN=admin:").map(str::to_string))
+        .ok_or("the recovery login file is missing, so Stalwart's setup cannot be answered")?;
+
+    let _ = sink.step("answering Stalwart's setup").await;
+    let answer = stalwart_jmap("admin", &recovery, &stalwart::bootstrap_request(input)).await.map_err(|err| {
+        format!(
+            "Stalwart's setup did not go through ({err}). If its setup already ran on an earlier attempt, its login was \
+             not saved: remove {} and install again",
+            dir.display()
+        )
+    })?;
+    let (user, password) = stalwart::parse_bootstrap_response(&answer)?;
+    crate::util::write_file_atomic(admin_path, stalwart::admin_file_contents(&user, &password).as_bytes(), 0o600)
+        .map_err(|err| format!("could not save Stalwart's administrator login to {}: {err}", admin_path.display()))?;
+    let _ = sink.step("saved Stalwart's administrator login").await;
+
+    // Recreating the container drops the recovery admin
+    std::fs::remove_file(env_path).map_err(|err| format!("could not remove {}: {err}", env_path.display()))?;
+    write_managed_text(&dir.join("docker-compose.yml"), stalwart_compose(input, false))
+        .map_err(|err| format!("could not rewrite the compose file: {err}"))?;
+    compose_up(stalwart::COMPOSE_PROJECT, dir, sink).await?;
+    stalwart_wait_ready(sink, "after the setup").await?;
+
+    let _ = sink.step("opening the submission port and adding the extra domains").await;
+    stalwart_jmap(&user, &password, &stalwart::submission_listener_request()).await?;
+    if let Some(body) = stalwart::additional_domains_request(input) {
+        stalwart_jmap(&user, &password, &body).await?;
+    }
+    // New listeners only take effect on a start
+    run_docker_streaming(&compose_restart_args(stalwart::COMPOSE_PROJECT, dir), sink).await?;
+    stalwart_wait_ready(sink, "after the restart").await
+}
+
+fn stalwart_compose(input: &Input, with_bootstrap_admin: bool) -> String {
+    if input.stalwart_staging {
+        stalwart::staging_compose_contents(input, with_bootstrap_admin)
+    } else {
+        stalwart::compose_contents(input, with_bootstrap_admin)
+    }
+}
+
+async fn finish_stalwart_staging(input: &Input, dir: &Path, sink: &EventSink) -> Result<(), String> {
+    write_managed_files(&stalwart_management_files(input))?;
+    let mut plan = stalwart::staging_plan(input);
+    plan.files = stalwart_cert_sync_files(input)
+        .into_iter()
+        .map(|file| stalwart::PlanFile {
+            path: file.path.to_string_lossy().into_owned(),
+            contents: file.contents,
+            mode: file.mode,
+        })
+        .collect();
+    let plan = serde_json::to_string_pretty(&plan)
+        .map_err(|err| format!("could not describe the trial install: {err}"))?;
+    crate::util::write_file_atomic(&dir.join(stalwart::STAGING_FILE), plan.as_bytes(), 0o600)
+        .map_err(|err| format!("could not save the trial install's plan: {err}"))?;
+    let _ = sink.step("Stalwart runs as a trial: no public ports and no web address until the migration is finished").await;
+    Ok(())
+}
+
+fn stalwart_cert_sync_files(input: &Input) -> Vec<ManagedFile> {
+    let unit_dir = Path::new("/etc/systemd/system");
+    vec![
+        ManagedFile {
+            path: PathBuf::from(stalwart::CERT_SYNC_SCRIPT_PATH),
+            contents: stalwart::cert_sync_script(input),
+            mode: Some(0o700),
+        },
+        ManagedFile {
+            path: unit_dir.join(format!("{}.service", stalwart::CERT_SYNC_UNIT)),
+            contents: stalwart::cert_sync_service_unit(),
+            mode: None,
+        },
+        ManagedFile {
+            path: unit_dir.join(format!("{}.timer", stalwart::CERT_SYNC_UNIT)),
+            contents: stalwart::cert_sync_timer_unit(),
+            mode: None,
+        },
+    ]
+}
+
+fn stalwart_management_files(input: &Input) -> Vec<ManagedFile> {
+    vec![ManagedFile {
+        path: PathBuf::from(stalwart::DKIM_DUMP_SCRIPT_PATH),
+        contents: stalwart::dkim_dump_script(input),
+        mode: Some(0o700),
+    }]
+}
+
 fn mailu_admin_exec_args(dir: &Path, argv: &[&str]) -> Vec<String> {
     let mut args = compose_file_args(mailu::COMPOSE_PROJECT, dir);
     args.push("exec".to_string());
@@ -7146,6 +7371,63 @@ pub async fn forget_service_sites(service_id: &str) -> Result<(), String> {
             .map_err(|()| "Caddy did not take the removal".to_string())?;
     }
     reconcile_home_network().await
+}
+
+/// The trial Stalwart's saved plan, if this host has one
+pub(crate) fn read_stalwart_plan(directory: &Path) -> Option<stalwart::StagingPlan> {
+    let text = std::fs::read_to_string(directory.join(stalwart::STAGING_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The Caddyfile blocks one service owns, as written now
+pub(crate) fn caddy_blocks_of(owner: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(CADDYFILE_PATH) else { return Vec::new() };
+    caddy::top_level_blocks(&text)
+        .into_iter()
+        .filter(|block| caddy::owner_of(block).is_some_and(|found| caddy::same_owner(&found, owner)))
+        .map(str::to_string)
+        .collect()
+}
+
+pub(crate) async fn restore_caddy_blocks(blocks: &[String]) -> Result<(), String> {
+    for block in blocks {
+        let names = caddy::header_names(block);
+        write_caddy_site(&names, block)?;
+    }
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    reload_caddy(&EventSink::detached()).await
+}
+
+pub(crate) async fn stalwart_go_live(plan: &stalwart::StagingPlan) -> Result<(), String> {
+    let sink = EventSink::detached();
+    let dir = PathBuf::from(&plan.directory);
+    write_managed_text(&dir.join("docker-compose.yml"), plan.final_compose.clone())
+        .map_err(|err| format!("could not write the compose file: {err}"))?;
+    compose_up(stalwart::COMPOSE_PROJECT, &dir, &sink).await?;
+    stalwart_wait_ready(&sink, "after going live").await?;
+    open_mail_firewall_ports(STALWART_FIREWALL_LABEL, &stalwart::firewall_ports(), &sink).await?;
+    let files: Vec<ManagedFile> = plan
+        .files
+        .iter()
+        .map(|file| ManagedFile { path: PathBuf::from(&file.path), contents: file.contents.clone(), mode: file.mode })
+        .collect();
+    install_cert_sync_unit(&files, stalwart::CERT_SYNC_SCRIPT_PATH, stalwart::CERT_SYNC_UNIT, &sink).await?;
+    write_caddy_site(&plan.caddy_names, &plan.caddy_site)?;
+    reload_caddy(&sink).await
+}
+
+pub(crate) async fn stalwart_back_to_trial(plan: &stalwart::StagingPlan) -> Result<(), String> {
+    let sink = EventSink::detached();
+    let dir = PathBuf::from(&plan.directory);
+    firewall::apply_service_ports(STALWART_FIREWALL_LABEL, &[]).await?;
+    let _ = run_quiet(&systemctl_bin(), &["disable", "--now", &format!("{}.timer", stalwart::CERT_SYNC_UNIT)]).await;
+    forget_service_sites("stalwart").await?;
+    write_managed_text(&dir.join("docker-compose.yml"), plan.staging_compose.clone())
+        .map_err(|err| format!("could not write the compose file: {err}"))?;
+    compose_up(stalwart::COMPOSE_PROJECT, &dir, &sink).await?;
+    stalwart_wait_ready(&sink, "after going back to the trial").await
 }
 
 /// The doors this host has now, for GetState
@@ -8892,7 +9174,7 @@ mod tests {
     }
 
     const SENT: &[&str] = &[
-        "mailcow_path", "mailu_path", "mailu_subnet", "docker_mailserver_path",
+        "mailcow_path", "mailu_path", "mailu_subnet", "docker_mailserver_path", "stalwart_path",
         "vaultwarden_hostname", "vaultwarden_container", "vaultwarden_data_path",
         "vaultwarden_allow_signups",
         "psono_hostname", "psono_path", "passbolt_hostname", "passbolt_path",

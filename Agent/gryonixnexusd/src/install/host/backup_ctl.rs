@@ -73,7 +73,7 @@ fn split_data_path(data_path: &str) -> (String, String) {
 /// Which part a service's data directory counts as
 fn data_part(id: &str) -> &'static str {
     match id {
-        "immich" | "nextcloud" | "photoprism" | "seafile" | "docker-mailserver" | "mailu" | "gitlab"
+        "immich" | "nextcloud" | "photoprism" | "seafile" | "docker-mailserver" | "mailu" | "stalwart" | "gitlab"
         | "forgejo" | "minecraft-java" | "minecraft-bedrock" | "anythingllm" | "open-webui" | "qdrant" => "files",
         _ => "settings",
     }
@@ -222,6 +222,7 @@ pub const BACKUP_CAPABLE_SERVICE_IDS: &[&str] = &[
     "mailcow",
     "mailu",
     "docker-mailserver",
+    "stalwart",
     "vaultwarden",
     "psono",
     "passbolt",
@@ -314,6 +315,21 @@ fn build_targets_1(input: &HostInput, result: &mut Vec<Target>) {
             backup_dir,
             encrypts_by_default: true,
             size_paths: vec![format!("{path}/mail-data"), format!("{path}/config")],
+            body,
+        });
+    }
+
+    if has("stalwart") {
+        // Stopped during the copy; .admin rides along encrypted
+        let path = p.stalwart_path.clone();
+        let backup_dir = "/opt/backups/stalwart".to_string();
+        let quiesce = [crate::install::mail::stalwart::SERVICE_NAME];
+        let body = archive_body("stalwart", &backup_dir, crate::install::mail::stalwart::COMPOSE_PROJECT, &path, &[], &quiesce, &[]);
+        result.push(Target {
+            id: "stalwart".to_string(),
+            backup_dir,
+            encrypts_by_default: true,
+            size_paths: vec![format!("{path}/data")],
             body,
         });
     }

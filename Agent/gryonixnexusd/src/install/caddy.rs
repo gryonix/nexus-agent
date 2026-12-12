@@ -91,7 +91,7 @@ pub fn without_stale_sites(caddyfile: &str, owner: &str, current: &[String]) -> 
 }
 
 /// The names a block's first line lists
-fn header_names(block: &str) -> Vec<String> {
+pub(crate) fn header_names(block: &str) -> Vec<String> {
     let header = block.lines().next().unwrap_or_default().trim().trim_end_matches('{');
     header.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()).collect()
 }

@@ -49,7 +49,7 @@ macro_rules! stored_fields {
 stored_fields!(
     adguard_path, anythingllm_path, authelia_path, crafty_path, docker_mailserver_path, forgejo_path,
     gitlab_path, headscale_path, home_assistant_path, homepage_path, immich_path, jellyfin_path,
-    litellm_path, mailcow_path, mailu_path, minecraft_bedrock_path, minecraft_java_path, mosquitto_path,
+    litellm_path, mailcow_path, mailu_path, stalwart_path, minecraft_bedrock_path, minecraft_java_path, mosquitto_path,
     n8n_path, nextcloud_path, open_webui_path, openclaw_path, passbolt_path, photoprism_path,
     pihole_path, psono_path, qdrant_path, seafile_path, vaultwarden_container, vaultwarden_data_path,
     zigbee2mqtt_path,

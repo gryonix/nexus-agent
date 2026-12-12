@@ -222,6 +222,7 @@ const CATALOG: &[(&str, &str, &str)] = &[
     ("mailcowdockerized", "mailcow", "Mailcow"),
     ("mailu", "mailu", "Mailu"),
     ("dockermailserver", "docker-mailserver", "Docker Mailserver"),
+    ("stalwart", "stalwart", "Stalwart"),
     ("vaultwarden", "vaultwarden", "Vaultwarden"),
     ("nextcloud", "nextcloud", "Nextcloud"),
     ("immich", "immich", "Immich"),

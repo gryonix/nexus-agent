@@ -3,6 +3,7 @@
 mod dms;
 mod mailcow;
 mod mailu;
+mod stalwart;
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -204,13 +205,19 @@ fn redact(password: &str, text: &str) -> String {
 }
 
 /// The installed engine, with what it needs to be driven
-enum Engine {
+pub(crate) enum Engine {
     Dms(String),
     Mailcow(mailcow::Access),
     Mailu(String),
+    Stalwart(stalwart::Access),
 }
 
 async fn engine() -> Result<Option<Engine>, EngineFailure> {
+    if let Some(id) = crate::mail_migration::serving_engine() {
+        if let Some(found) = engine_for(&id).await? {
+            return Ok(Some(found));
+        }
+    }
     if let Some(container) = dms::find().await.map_err(EngineFailure::Unreachable)? {
         return Ok(Some(Engine::Dms(container)));
     }
@@ -218,39 +225,75 @@ async fn engine() -> Result<Option<Engine>, EngineFailure> {
         return Ok(Some(Engine::Mailcow(access)));
     }
     let admin = mailu::find().await.map_err(EngineFailure::Unreachable)?;
-    Ok(admin.map(Engine::Mailu))
+    if let Some(admin) = admin {
+        return Ok(Some(Engine::Mailu(admin)));
+    }
+    Ok(stalwart::find().await?.map(Engine::Stalwart))
+}
+
+/// One named engine, if it is installed
+pub(crate) async fn engine_for(service_id: &str) -> Result<Option<Engine>, EngineFailure> {
+    Ok(match service_id {
+        "docker-mailserver" => dms::find().await.map_err(EngineFailure::Unreachable)?.map(Engine::Dms),
+        "mailcow" => mailcow::find().await?.map(Engine::Mailcow),
+        "mailu" => mailu::find().await.map_err(EngineFailure::Unreachable)?.map(Engine::Mailu),
+        "stalwart" => stalwart::find().await?.map(Engine::Stalwart),
+        _ => None,
+    })
+}
+
+impl EngineFailure {
+    /// The failure as one sentence
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            EngineFailure::Unreachable(err) => format!("the mail engine could not be reached: {err}"),
+            EngineFailure::Refused(detail) if detail.is_empty() => "the mail engine refused the request".to_string(),
+            EngineFailure::Refused(detail) => detail.clone(),
+        }
+    }
 }
 
 impl Engine {
-    async fn list(&self) -> Result<Vec<pb::Mailbox>, EngineFailure> {
+    pub(crate) async fn ensure_domain(&self, domain: &str) -> Result<(), EngineFailure> {
+        match self {
+            Engine::Stalwart(access) => stalwart::ensure_domain(access, domain).await,
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) async fn list(&self) -> Result<Vec<pb::Mailbox>, EngineFailure> {
         match self {
             Engine::Dms(container) => dms::list(container).await,
             Engine::Mailcow(access) => mailcow::list(access).await,
             Engine::Mailu(admin) => mailu::list(admin).await,
+            Engine::Stalwart(access) => stalwart::list(access).await,
         }
     }
 
-    async fn create(&self, address: &str, password: &str) -> Result<(), EngineFailure> {
+    pub(crate) async fn create(&self, address: &str, password: &str) -> Result<(), EngineFailure> {
         match self {
             Engine::Dms(container) => dms::create(container, address, password).await,
             Engine::Mailcow(access) => mailcow::create(access, address, password).await,
             Engine::Mailu(admin) => mailu::create(admin, address, password).await,
+            Engine::Stalwart(access) => stalwart::create(access, address, password).await,
         }
     }
 
-    async fn set_password(&self, address: &str, password: &str) -> Result<(), EngineFailure> {
+    pub(crate) async fn set_password(&self, address: &str, password: &str) -> Result<(), EngineFailure> {
         match self {
             Engine::Dms(container) => dms::set_password(container, address, password).await,
             Engine::Mailcow(access) => mailcow::set_password(access, address, password).await,
             Engine::Mailu(admin) => mailu::set_password(admin, address, password).await,
+            Engine::Stalwart(access) => stalwart::set_password(access, address, password).await,
         }
     }
 
-    async fn delete(&self, address: &str) -> Result<(), EngineFailure> {
+    pub(crate) async fn delete(&self, address: &str) -> Result<(), EngineFailure> {
         match self {
             Engine::Dms(container) => dms::delete(container, address).await,
             Engine::Mailcow(access) => mailcow::delete(access, address).await,
             Engine::Mailu(admin) => mailu::delete(admin, address).await,
+            Engine::Stalwart(access) => stalwart::delete(access, address).await,
         }
     }
 }

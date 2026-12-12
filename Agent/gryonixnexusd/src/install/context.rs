@@ -175,6 +175,9 @@ pub struct Input {
     pub mailu_path: String,
     /// `ServiceSettings.mailuSubnet`
     pub mailu_subnet: String,
+    /// Where Stalwart keeps its state
+    pub stalwart_path: String,
+    pub stalwart_staging: bool,
     /// Whether this deployment wants CrowdSec on the host at all
     pub crowdsec_enabled: bool,
 }
@@ -250,6 +253,8 @@ impl Default for Input {
             mailcow_path: "/opt/mailcow-dockerized".to_string(),
             docker_mailserver_path: "/opt/docker-mailserver".to_string(),
             mailu_path: "/opt/mailu".to_string(), mailu_subnet: "10.254.29.0/24".to_string(),
+            stalwart_path: "/opt/stalwart".to_string(),
+            stalwart_staging: false,
             crowdsec_enabled: true,
         }
     }

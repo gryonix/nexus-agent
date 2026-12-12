@@ -13,7 +13,7 @@ const CONF_FILE: &str = "mailcow.conf";
 const API_TIMEOUT_SECS: &str = "20";
 
 /// What the API calls need: the key mailcow.conf holds
-pub(super) struct Access {
+pub(crate) struct Access {
     key: String,
 }
 

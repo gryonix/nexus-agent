@@ -40,7 +40,7 @@ pub fn lan_access(id: &str) -> Option<LanAccess> {
         "gitlab" => Apps { port: 18084 },
         "psono" => Apps { port: 18089 },
         "passbolt" => BrowserOnly(HTTPS_BOUND),
-        "mailcow" | "mailu" | "docker-mailserver" => BrowserOnly("mail apps use IMAP and SMTP"),
+        "mailcow" | "mailu" | "docker-mailserver" | "stalwart" => BrowserOnly("mail apps use IMAP and SMTP"),
         "headscale" => BrowserOnly("Tailscale clients need its HTTPS control address"),
         "authelia" => BrowserOnly("it signs people in for other sites"),
         "zigbee2mqtt" | "odio" | "crafty-controller" | "adguard-home" | "pihole" | "homepage" | "vpn-panel" | "n8n"

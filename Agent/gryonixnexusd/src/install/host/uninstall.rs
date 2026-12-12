@@ -91,7 +91,7 @@ fn spec_for(id: &str, input: &Input, backups: &BackupPaths) -> Spec {
 }
 
 fn spec_for_1(id: &str, input: &Input, backups: &BackupPaths) -> Option<Spec> {
-    use crate::install::mail::{mailcow, mailu};
+    use crate::install::mail::{mailcow, mailu, stalwart};
     match id {
         "mailcow" => Some(Spec {
             compose_project: Some(mailcow::COMPOSE_PROJECT),
@@ -132,6 +132,28 @@ fn spec_for_1(id: &str, input: &Input, backups: &BackupPaths) -> Option<Spec> {
                     "rm -f '{cert}'.bak.* '{dkim}'.bak.*",
                     cert = mailu::CERT_SYNC_SCRIPT_PATH,
                     dkim = mailu::DKIM_DUMP_SCRIPT_PATH
+                ),
+                "systemctl daemon-reload || true".to_string(),
+            ],
+        }),
+        "stalwart" => Some(Spec {
+            compose_project: Some(stalwart::COMPOSE_PROJECT),
+            config_directory: None,
+            data_paths: vec![input.stalwart_path.clone()],
+            backup_dirs: Vec::new(),
+            pre_steps: Vec::new(),
+            post_steps: vec![
+                format!("systemctl disable --now {unit}.timer >/dev/null 2>&1 || true", unit = stalwart::CERT_SYNC_UNIT),
+                format!(
+                    "rm -f /etc/systemd/system/{unit}.service /etc/systemd/system/{unit}.timer '{cert}' '{dkim}'",
+                    unit = stalwart::CERT_SYNC_UNIT,
+                    cert = stalwart::CERT_SYNC_SCRIPT_PATH,
+                    dkim = stalwart::DKIM_DUMP_SCRIPT_PATH
+                ),
+                format!(
+                    "rm -f '{cert}'.bak.* '{dkim}'.bak.*",
+                    cert = stalwart::CERT_SYNC_SCRIPT_PATH,
+                    dkim = stalwart::DKIM_DUMP_SCRIPT_PATH
                 ),
                 "systemctl daemon-reload || true".to_string(),
             ],
@@ -510,10 +532,11 @@ fn spec_for_7(id: &str, input: &Input, backups: &BackupPaths) -> Option<Spec> {
 }
 
 pub(crate) fn hostname_for(id: &str, input: &Input) -> Option<String> {
-    use crate::install::mail::{dockermailserver as dms, mailcow, mailu};
+    use crate::install::mail::{dockermailserver as dms, mailcow, mailu, stalwart};
     match id {
         "mailcow" => Some(mailcow::hostname(input)),
         "mailu" => Some(mailu::hostname(input)),
+        "stalwart" => Some(stalwart::hostname(input)),
         "docker-mailserver" => Some(dms::hostname(input)),
         "vaultwarden" => Some(crate::install::vaultwarden::hostname(input)),
         "psono" => Some(crate::install::psono::hostname(input)),

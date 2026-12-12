@@ -48,7 +48,7 @@ const KEEP_JOBS: usize = 80;
 
 const FOLLOW_POLL: Duration = Duration::from_millis(250);
 
-fn state_dir() -> PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     PathBuf::from(std::env::var(STATE_DIR_ENV).unwrap_or_else(|_| STATE_DIR_FALLBACK.to_string()))
 }
 

@@ -6,7 +6,7 @@ use super::context::Input;
 type Shelf = (&'static str, &'static str, &'static [(&'static str, &'static str)]);
 
 const MAIL: &[(&str, &str)] =
-    &[("mailcow", "Mailcow"), ("mailu", "Mailu"), ("docker-mailserver", "Docker Mailserver")];
+    &[("mailcow", "Mailcow"), ("mailu", "Mailu"), ("docker-mailserver", "Docker Mailserver"), ("stalwart", "Stalwart")];
 const PASSWORDS: &[(&str, &str)] =
     &[("vaultwarden", "Vaultwarden"), ("psono", "Psono"), ("passbolt", "Passbolt")];
 const FILES: &[(&str, &str)] = &[("nextcloud", "Nextcloud"), ("seafile", "Seafile")];
@@ -109,10 +109,11 @@ pub fn categories() -> Vec<Shelf> {
 }
 
 pub fn web_ingress_for(id: &str, input: &Input) -> Option<WebIngress> {
-    use super::mail::{dockermailserver as dms, mailcow, mailu};
+    use super::mail::{dockermailserver as dms, mailcow, mailu, stalwart};
     match id {
         "mailcow" => Some(mailcow::web_ingress(input)),
         "mailu" => Some(mailu::web_ingress(input)),
+        "stalwart" => Some(stalwart::web_ingress(input)),
         "docker-mailserver" => Some(dms::web_ingress(input)),
         "vaultwarden" => Some(super::vaultwarden::web_ingress(input)),
         "psono" => Some(super::psono::web_ingress(input)),

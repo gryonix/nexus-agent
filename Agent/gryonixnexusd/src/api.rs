@@ -748,6 +748,18 @@ async fn route_security(path: &str, codec: Codec, bytes: Bytes) -> anyhow::Resul
 
 async fn route_uninstall(path: &str, codec: Codec, bytes: Bytes, store: Arc<Mutex<Store>>) -> anyhow::Result<Option<Resp>> {
     match path {
+        "/gryonixnexusd.v1.MailMigration/GetMailMigration" => ({
+            let req: pb::GetMailMigrationRequest = codec.decode(&bytes)?;
+            Ok(crate::mail_migration::get(codec, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.MailMigration/RunMailMigration" => ({
+            let req: pb::RunMailMigrationRequest = codec.decode_enveloped(&bytes)?;
+            Ok(crate::mail_migration::run(codec, req).await)
+        }).map(Some),
+        "/gryonixnexusd.v1.MailMigration/TakeMailMigrationPasswords" => ({
+            let req: pb::TakeMailMigrationPasswordsRequest = codec.decode(&bytes)?;
+            Ok(crate::mail_migration::take_passwords(codec, req).await)
+        }).map(Some),
         "/gryonixnexusd.v1.Uninstall/RemoveService" => ({
             let req: pb::RemoveServiceRequest = codec.decode_enveloped(&bytes)?;
             Ok(uninstall::remove_service(codec, req, store).await)

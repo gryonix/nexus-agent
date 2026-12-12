@@ -1,0 +1,4 @@
+hostname=mail.example.com
+upstreamPort=8105
+adminGuard=true
+upstreamHTTPS=false

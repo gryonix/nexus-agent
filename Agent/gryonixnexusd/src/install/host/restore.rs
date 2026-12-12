@@ -12,6 +12,7 @@ const RESTORABLE_ORDER: &[&str] = &[
     "mailcow",
     "mailu",
     "docker-mailserver",
+    "stalwart",
     "vaultwarden",
     "psono",
     "passbolt",
@@ -216,8 +217,14 @@ fn archive_plan_for_2(id: &str, input: &Input) -> Option<ArchivePlan> {
 }
 
 fn archive_plan_for_3(id: &str, input: &Input) -> Option<ArchivePlan> {
-    use crate::install::mail::mailu;
+    use crate::install::mail::{mailu, stalwart};
     match id {
+        "stalwart" => Some(ArchivePlan {
+            compose_project: stalwart::COMPOSE_PROJECT,
+            data_path: input.stalwart_path.clone(),
+            databases: Vec::new(),
+            quiesce_services: vec![stalwart::SERVICE_NAME],
+        }),
         "n8n" => Some(ArchivePlan {
             compose_project: crate::install::n8n::COMPOSE_PROJECT,
             data_path: format!("{}/data", input.n8n_path),

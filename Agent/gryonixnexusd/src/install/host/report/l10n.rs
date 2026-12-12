@@ -1039,6 +1039,20 @@ pub fn mailu_dkim_pending_note(l: Language) -> String {
     }
 }
 
+pub fn stalwart_dkim_pending_note(l: Language) -> String {
+    match l {
+        Language::En => "not ready yet — open Domains in the Stalwart admin UI to see the DKIM record".to_string(),
+        Language::De => "noch nicht bereit — öffnen Sie Domains in der Stalwart-Admin-UI, um den DKIM-Eintrag zu sehen".to_string(),
+        Language::Fr => "pas encore prêt — ouvrez Domaines dans l'interface d'administration Stalwart pour voir l'enregistrement DKIM".to_string(),
+        Language::Es => "aún no está listo: abre Dominios en el panel de Stalwart para ver el registro DKIM".to_string(),
+        Language::Ru => "ещё не готово — откройте Domains в админке Stalwart, чтобы увидеть DKIM-запись".to_string(),
+        Language::Uk => "ще не готово — відкрийте Domains в адмінці Stalwart, щоб побачити DKIM-запис".to_string(),
+        Language::It => "non ancora pronto: apri Domini nel pannello di Stalwart per vedere il record DKIM".to_string(),
+        Language::Ja => "まだ準備できていません — Stalwart の管理画面の Domains で DKIM レコードを確認してください".to_string(),
+        Language::Zh => "尚未就绪 — 请在 Stalwart 管理界面的 Domains 中查看 DKIM 记录".to_string(),
+    }
+}
+
 pub fn open_vpn_clients_note(l: Language) -> String {
     match l {
         Language::En => "Import the .ovpn into OpenVPN Connect (iOS/Android/desktop). The same profile can be downloaded later from the Files tab.".to_string(),

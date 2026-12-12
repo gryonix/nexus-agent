@@ -437,7 +437,16 @@ name = "gryonixnexusd"
 # addresses with an SSH session open (the app reaches this agent through a
 # tunnel and cannot see its own), and every mutating call re-reads the list from
 # the host rather than echoing the request.
-version = "26.12.8-9"
+# 26.12.12-1 — Stalwart joins the mail shelf as the fourth engine. The agent
+# installs it itself (a setup wizard answered through the server's own JMAP
+# API, the administrator's login saved in `.admin`, the container recreated
+# without the recovery admin), keeps Caddy's certificate in it, dumps its DKIM
+# records, backs it up, updates it and removes it, and the four Mail RPCs now
+# manage its mailboxes. The MailMigration RPCs and the install `staging` flag
+# move mail from mailcow, Mailu or docker-mailserver to it from the app. A host
+# left on 26.12.8-9 does not know the id "stalwart" or those RPCs, so the bump
+# is what lets the app install, manage and migrate to it.
+version = "26.12.12-1"
 edition = "2021"
 rust-version = "1.75"
 publish = false
