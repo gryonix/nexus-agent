@@ -5740,6 +5740,9 @@ async fn install_stalwart_steps(input: &Input, sink: &EventSink) -> Result<(), S
     write_managed_files(&stalwart_management_files(input))?;
 
     write_caddy_site(&stalwart::caddy_site_names(input), &stalwart::caddy_site(input))?;
+    if let Err(why) = write_stalwart_autoconfig_site(&stalwart::mail_domains(input), &stalwart::hostname(input)).await {
+        let _ = sink.step(&format!("mail apps will not configure themselves: {why}")).await;
+    }
     reload_caddy(sink).await?;
     stalwart_trust_site_names(&dir, &stalwart::hostname(input), sink).await;
 
@@ -7321,6 +7324,19 @@ async fn write_autoconfig_site(domains: &[String]) -> Result<Option<(String, Str
     })
 }
 
+/// Points the autoconfig names of the mail domains at Stalwart
+async fn write_stalwart_autoconfig_site(domains: &[String], mail_host: &str) -> Result<(), String> {
+    let names = names_on_mail_host(mail_host, stalwart::autoconfig_site_names(domains)).await;
+    with_caddyfile_lock(|| {
+        let existing = std::fs::read_to_string(CADDYFILE_PATH).unwrap_or_default();
+        let updated = caddy::with_autoconfig_site(&existing, stalwart::autoconfig_site(&names).as_deref());
+        if updated.trim() != existing.trim() {
+            std::fs::write(CADDYFILE_PATH, &updated).map_err(|err| format!("could not write {CADDYFILE_PATH}: {err}"))?;
+        }
+        Ok(())
+    })
+}
+
 /// Names whose addresses match the mail host's
 async fn names_on_mail_host(mail_host: &str, names: Vec<String>) -> Vec<String> {
     let mail: Vec<_> = lookup_addresses(mail_host).await.into_iter().filter(|ip| !ip.is_loopback()).collect();
@@ -7434,6 +7450,11 @@ pub(crate) async fn stalwart_go_live(plan: &stalwart::StagingPlan) -> Result<(),
         .collect();
     install_cert_sync_unit(&files, stalwart::CERT_SYNC_SCRIPT_PATH, stalwart::CERT_SYNC_UNIT, &sink).await?;
     write_caddy_site(&plan.caddy_names, &plan.caddy_site)?;
+    if let Some(mail_host) = plan.caddy_names.first() {
+        if let Err(why) = write_stalwart_autoconfig_site(&plan.domains, mail_host).await {
+            let _ = sink.step(&format!("mail apps will not configure themselves: {why}")).await;
+        }
+    }
     reload_caddy(&sink).await?;
     if let Some(default_host) = plan.caddy_names.first() {
         stalwart_trust_site_names(&dir, default_host, &sink).await;

@@ -158,6 +158,16 @@ pub fn caddy_site_names(input: &Input) -> Vec<String> {
     names
 }
 
+/// Names mail apps ask for their settings on
+pub fn autoconfig_site_names(domains: &[String]) -> Vec<String> {
+    domains.iter().flat_map(|d| ["autodiscover", "autoconfig"].map(|label| format!("{label}.{d}"))).collect()
+}
+
+/// The autoconfig site, or none when no name is ready
+pub fn autoconfig_site(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| caddy::autoconfig_site_over(SERVICE_ID, names, WEB_UI_PORT, false))
+}
+
 pub fn caddy_site(input: &Input) -> String {
     let ingress = web_ingress(input);
     let joined = caddy_site_names(input).join(", ");
@@ -514,6 +524,18 @@ mod tests {
         assert_eq!(patch["services/webdav/hostname"], "mail.example.net");
         assert_eq!(patch["services/caldav/hostname"], "mail.box.local");
         assert!(patch.get("services/carddav/hostname").is_none());
+    }
+
+    #[test]
+    fn the_autoconfig_site_is_stalwarts_own_and_answers_only_the_config_paths() {
+        let names = autoconfig_site_names(&["example.com".to_string(), "example.net".to_string()]);
+        assert_eq!(names, ["autodiscover.example.com", "autoconfig.example.com", "autodiscover.example.net", "autoconfig.example.net"]);
+        let site = autoconfig_site(&names).unwrap();
+        assert!(site.starts_with("autodiscover.example.com, autoconfig.example.com, "), "{site}");
+        assert!(site.contains("# gryonixnexus: stalwart"), "{site}");
+        assert!(site.contains("reverse_proxy 127.0.0.1:8105") && !site.contains("https://127.0.0.1"), "{site}");
+        assert!(site.contains("/.well-known/autoconfig/*") && site.contains("respond 404"), "{site}");
+        assert!(autoconfig_site(&[]).is_none());
     }
 
     #[test]

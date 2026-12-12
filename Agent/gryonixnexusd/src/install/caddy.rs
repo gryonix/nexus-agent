@@ -305,7 +305,12 @@ pub const AUTOCONFIG_PATHS: &[&str] = &["/autodiscover/*", "/mail/config-v1.1.xm
 
 /// Public site serving only mail autoconfiguration files
 pub fn autoconfig_site(owner: &str, names: &[String], upstream_port: u16) -> String {
-    let proxy = proxy_block(upstream_port, true, false).replace('\n', "\n    ");
+    autoconfig_site_over(owner, names, upstream_port, true)
+}
+
+/// The same site over plain HTTP or HTTPS
+pub fn autoconfig_site_over(owner: &str, names: &[String], upstream_port: u16, upstream_https: bool) -> String {
+    let proxy = proxy_block(upstream_port, upstream_https, false).replace('\n', "\n    ");
     let paths = AUTOCONFIG_PATHS.join(" ");
     format!(
         "{} {{\n    {}\n    @{AUTOCONFIG_MATCHER} path {paths}\n    handle @{AUTOCONFIG_MATCHER} {{\n        {proxy}\n    }}\n    handle {{\n        respond 404\n    }}\n}}",

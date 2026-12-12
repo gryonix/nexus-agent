@@ -450,7 +450,9 @@ name = "gryonixnexusd"
 # not only on its main host: the other names become service host names.
 # 26.12.12-3 — the MailMigration service answers GetMailEngineAdmin, so the app
 # can show where Stalwart's own admin is and the login saved for it.
-version = "26.12.12-3"
+# 26.12.12-4 — Stalwart gets the autoconfig and autodiscover addresses mail apps
+# ask for their settings on, after an install and after a migration finishes.
+version = "26.12.12-4"
 edition = "2021"
 rust-version = "1.75"
 publish = false
