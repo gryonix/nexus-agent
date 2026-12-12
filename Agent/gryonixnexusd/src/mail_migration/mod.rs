@@ -78,6 +78,19 @@ pub async fn take_passwords(codec: Codec, _req: pb::TakeMailMigrationPasswordsRe
         .unwrap_or_else(|err| connect_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &err.to_string()))
 }
 
+/// The engine's web admin login
+pub async fn engine_admin(codec: Codec, req: pb::GetMailEngineAdminRequest) -> Resp {
+    if req.service_id != TARGET {
+        return Refusal(format!("'{}' has no saved administrator login", truncate(&req.service_id))).response();
+    }
+    let Some((username, password)) = mailbox::stalwart_admin_login().await else {
+        return Refusal("this server has no saved administrator login for Stalwart".to_string()).response();
+    };
+    codec
+        .encode(&pb::MailEngineAdmin { service_id: req.service_id, username, password })
+        .unwrap_or_else(|err| connect_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &err.to_string()))
+}
+
 fn to_pb(state: Option<&State>) -> pb::MailMigrationState {
     let Some(state) = state else {
         return pb::MailMigrationState { stage: pb::MailMigrationStage::Idle as i32, ..Default::default() };
@@ -490,6 +503,13 @@ async fn abandon(sink: &Sink) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_the_new_engine_has_an_admin_login_to_read() {
+        let req = pb::GetMailEngineAdminRequest { service_id: "mailcow".to_string() };
+        let response = engine_admin(Codec::Json, req).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
 
     fn at(stage: Stage, seen: bool) -> State {
         State {

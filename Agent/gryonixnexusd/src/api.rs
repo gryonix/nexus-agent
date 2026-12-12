@@ -760,6 +760,10 @@ async fn route_uninstall(path: &str, codec: Codec, bytes: Bytes, store: Arc<Mute
             let req: pb::TakeMailMigrationPasswordsRequest = codec.decode(&bytes)?;
             Ok(crate::mail_migration::take_passwords(codec, req).await)
         }).map(Some),
+        "/gryonixnexusd.v1.MailMigration/GetMailEngineAdmin" => ({
+            let req: pb::GetMailEngineAdminRequest = codec.decode(&bytes)?;
+            Ok(crate::mail_migration::engine_admin(codec, req).await)
+        }).map(Some),
         "/gryonixnexusd.v1.Uninstall/RemoveService" => ({
             let req: pb::RemoveServiceRequest = codec.decode_enveloped(&bytes)?;
             Ok(uninstall::remove_service(codec, req, store).await)

@@ -26,6 +26,12 @@ impl Access {
     }
 }
 
+/// The saved administrator login, user then password
+pub(crate) async fn admin_login() -> Option<(String, String)> {
+    let access = find().await.ok().flatten()?;
+    Some((access.user, access.password))
+}
+
 pub(super) async fn find() -> Result<Option<Access>, EngineFailure> {
     let dir = discover::directory_of_service(SERVICE_ID).await.map_err(EngineFailure::Unreachable)?;
     let Some(dir) = dir else { return Ok(None) };

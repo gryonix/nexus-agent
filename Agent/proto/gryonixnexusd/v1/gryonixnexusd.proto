@@ -4808,6 +4808,7 @@ service MailMigration {
   rpc RunMailMigration(RunMailMigrationRequest) returns (stream MailMigrationEvent);
   // The passwords of the new mailboxes; the app shows them to the owner.
   rpc TakeMailMigrationPasswords(TakeMailMigrationPasswordsRequest) returns (MailMigrationPasswords);
+  rpc GetMailEngineAdmin(GetMailEngineAdminRequest) returns (MailEngineAdmin);
 }
 
 enum MailMigrationStep {
@@ -4890,4 +4891,15 @@ message MailMigrationPassword {
 
 message MailMigrationPasswords {
   repeated MailMigrationPassword passwords = 1;
+}
+
+message GetMailEngineAdminRequest {
+  string service_id = 1;
+}
+
+// The administrator login of a mail engine's own web admin
+message MailEngineAdmin {
+  string service_id = 1;
+  string username = 2;
+  string password = 3;
 }

@@ -448,7 +448,9 @@ name = "gryonixnexusd"
 # is what lets the app install, manage and migrate to it.
 # 26.12.12-2 — Stalwart's own sign-in opens on every web address of its site,
 # not only on its main host: the other names become service host names.
-version = "26.12.12-2"
+# 26.12.12-3 — the MailMigration service answers GetMailEngineAdmin, so the app
+# can show where Stalwart's own admin is and the login saved for it.
+version = "26.12.12-3"
 edition = "2021"
 rust-version = "1.75"
 publish = false

@@ -5,6 +5,8 @@ mod mailcow;
 mod mailu;
 mod stalwart;
 
+pub(crate) use stalwart::admin_login as stalwart_admin_login;
+
 use std::process::Stdio;
 use std::time::Duration;
 
