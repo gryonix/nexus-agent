@@ -208,6 +208,38 @@ pub fn additional_domains_request(input: &Input) -> Option<String> {
     Some(request(&format!("[\"x:Domain/set\",{{\"create\":{{{}}}}},\"0\"]", creates.join(","))))
 }
 
+/// Services whose host names count as first party
+const TRUSTED_SERVICES: [&str; 4] = ["webdav", "caldav", "carddav", "jmap"];
+
+/// Site names other than the default host
+pub fn trusted_extra_names(site_names: &[String], default_host: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in site_names {
+        if name != default_host && !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names.truncate(TRUSTED_SERVICES.len());
+    names
+}
+
+/// Makes the site's other names first-party hosts
+pub fn trusted_names_request(site_names: &[String], default_host: &str) -> Option<String> {
+    let names = trusted_extra_names(site_names, default_host);
+    if names.is_empty() {
+        return None;
+    }
+    let patch: Vec<String> = names
+        .iter()
+        .zip(TRUSTED_SERVICES)
+        .map(|(name, service)| format!("\"services/{service}/hostname\":{}", json_string(name)))
+        .collect();
+    Some(request(&format!(
+        "[\"x:SystemSettings/set\",{{\"update\":{{\"singleton\":{{{}}}}}}},\"0\"]",
+        patch.join(",")
+    )))
+}
+
 /// Every domain with its zone file
 pub fn zone_request() -> String {
     request(
@@ -271,7 +303,7 @@ for line in zone.splitlines():
     if not m:
         continue
     parts = re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(2))
-    print("GRYONIXNEXUS_DKIM " + m.group(1) + ' "' + "".join(parts) + '"')
+    print("GRYONIXNEXUS_DKIM " + m.group(1) + " " + "".join(parts))
 "##;
 
 const JMAP_FETCH_PY: &str = r##"import base64, sys, urllib.request
@@ -474,6 +506,29 @@ mod tests {
     }
 
     #[test]
+    fn other_web_addresses_become_trusted_service_hosts() {
+        let names: Vec<String> = ["mail.example.com", "mail.example.net", "mail.box.local"].map(String::from).to_vec();
+        let value: serde_json::Value = serde_json::from_str(&trusted_names_request(&names, "mail.example.com").unwrap()).unwrap();
+        let patch = &value["methodCalls"][0][1]["update"]["singleton"];
+        assert_eq!(value["methodCalls"][0][0], "x:SystemSettings/set");
+        assert_eq!(patch["services/webdav/hostname"], "mail.example.net");
+        assert_eq!(patch["services/caldav/hostname"], "mail.box.local");
+        assert!(patch.get("services/carddav/hostname").is_none());
+    }
+
+    #[test]
+    fn the_default_host_alone_needs_no_trusted_names() {
+        let names = vec!["mail.example.com".to_string(), "mail.example.com".to_string()];
+        assert!(trusted_names_request(&names, "mail.example.com").is_none());
+    }
+
+    #[test]
+    fn at_most_four_extra_names_are_trusted_and_none_twice() {
+        let names: Vec<String> = ["a", "b", "b", "c", "d", "e", "f"].iter().map(|n| format!("{n}.local")).collect();
+        assert_eq!(trusted_extra_names(&names, "x.local"), ["a.local", "b.local", "c.local", "d.local"]);
+    }
+
+    #[test]
     fn there_is_no_domains_request_without_additional_domains() {
         assert!(additional_domains_request(&base("example.com")).is_none());
     }
@@ -552,11 +607,11 @@ mod tests {
         assert_eq!(lines.len(), 2, "{out}");
         assert_eq!(
             lines[0],
-            "GRYONIXNEXUS_DKIM v1-ed25519-20261211._domainkey.gxlab.test \"v=DKIM1; k=ed25519; h=sha256; p=+S6xf6lMwVDJxX4jeBhgHNpUT51cRyhaohZqBq9EIa0=\""
+            "GRYONIXNEXUS_DKIM v1-ed25519-20261211._domainkey.gxlab.test v=DKIM1; k=ed25519; h=sha256; p=+S6xf6lMwVDJxX4jeBhgHNpUT51cRyhaohZqBq9EIa0="
         );
         assert_eq!(
             lines[1],
-            "GRYONIXNEXUS_DKIM v1-rsa-20261211._domainkey.gxlab.test \"v=DKIM1; k=rsa; h=sha256; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\""
+            "GRYONIXNEXUS_DKIM v1-rsa-20261211._domainkey.gxlab.test v=DKIM1; k=rsa; h=sha256; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"
         );
     }
 

@@ -5741,8 +5741,27 @@ async fn install_stalwart_steps(input: &Input, sink: &EventSink) -> Result<(), S
 
     write_caddy_site(&stalwart::caddy_site_names(input), &stalwart::caddy_site(input))?;
     reload_caddy(sink).await?;
+    stalwart_trust_site_names(&dir, &stalwart::hostname(input), sink).await;
 
     Ok(())
+}
+
+/// Lets Stalwart's sign-in open on every site name
+async fn stalwart_trust_site_names(dir: &Path, default_host: &str, sink: &EventSink) {
+    let Some(block) = caddy_blocks_of("stalwart").into_iter().next() else { return };
+    let Some(body) = stalwart::trusted_names_request(&caddy::header_names(&block), default_host) else { return };
+    let login = std::fs::read_to_string(dir.join(stalwart::ADMIN_FILE)).unwrap_or_default();
+    let mut lines = login.lines();
+    let (Some(user), Some(password)) = (lines.next(), lines.next()) else { return };
+    let _ = sink.step("letting Stalwart's sign-in open on every web address").await;
+    if let Err(why) = stalwart_jmap(user, password, &body).await {
+        let _ = sink.step(&format!("Stalwart keeps its default sign-in addresses: {why}")).await;
+        return;
+    }
+    // Host names are read at start
+    if run_docker_streaming(&compose_restart_args(stalwart::COMPOSE_PROJECT, dir), sink).await.is_ok() {
+        let _ = stalwart_wait_ready(sink, "after the sign-in addresses").await;
+    }
 }
 
 /// Answers the setup wizard, then drops the recovery admin
@@ -7415,7 +7434,11 @@ pub(crate) async fn stalwart_go_live(plan: &stalwart::StagingPlan) -> Result<(),
         .collect();
     install_cert_sync_unit(&files, stalwart::CERT_SYNC_SCRIPT_PATH, stalwart::CERT_SYNC_UNIT, &sink).await?;
     write_caddy_site(&plan.caddy_names, &plan.caddy_site)?;
-    reload_caddy(&sink).await
+    reload_caddy(&sink).await?;
+    if let Some(default_host) = plan.caddy_names.first() {
+        stalwart_trust_site_names(&dir, default_host, &sink).await;
+    }
+    Ok(())
 }
 
 pub(crate) async fn stalwart_back_to_trial(plan: &stalwart::StagingPlan) -> Result<(), String> {

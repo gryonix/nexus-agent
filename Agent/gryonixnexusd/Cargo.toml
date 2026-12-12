@@ -446,7 +446,9 @@ name = "gryonixnexusd"
 # move mail from mailcow, Mailu or docker-mailserver to it from the app. A host
 # left on 26.12.8-9 does not know the id "stalwart" or those RPCs, so the bump
 # is what lets the app install, manage and migrate to it.
-version = "26.12.12-1"
+# 26.12.12-2 — Stalwart's own sign-in opens on every web address of its site,
+# not only on its main host: the other names become service host names.
+version = "26.12.12-2"
 edition = "2021"
 rust-version = "1.75"
 publish = false
