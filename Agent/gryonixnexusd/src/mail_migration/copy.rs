@@ -157,13 +157,25 @@ fn prepare_work(work: &Path) -> Result<(), String> {
         .map_err(|err| format!("could not write the copy tool: {err}"))
 }
 
+/// The export, written plain
+fn backup_args(container: &str, address: &str, inside: &str) -> Vec<String> {
+    let words = [
+        "exec", container, "doveadm", "-o", "plugin/zlib_save=", "-o", "plugin/mail_crypt_save_version=0", "-o", "mail_attachment_dir=",
+        "backup", "-u", address,
+    ];
+    let mut args: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+    args.push(format!("maildir:{inside}"));
+    args
+}
+
 async fn copy_one(sink: &Sink, container: &str, work: &Path, address: &str, password: &str) -> Result<Outcome, String> {
     let inside = format!("{EXPORT_ROOT}/{address}");
     let outside = work.join("export").join(address);
     let _ = docker(&["exec", "-u", "root", container, "rm", "-rf", &inside], QUICK_TIMEOUT_SECS).await;
     let _ = std::fs::remove_dir_all(&outside);
 
-    docker(&["exec", container, "doveadm", "backup", "-u", address, &format!("maildir:{inside}")], EXPORT_TIMEOUT_SECS)
+    let backup = backup_args(container, address, &inside);
+    docker(&backup.iter().map(String::as_str).collect::<Vec<_>>(), EXPORT_TIMEOUT_SECS)
         .await
         .map_err(|why| format!("the old engine could not read the mailbox: {why}"))?;
     let carried = docker(&["cp", &format!("{container}:{inside}"), &outside.to_string_lossy()], EXPORT_TIMEOUT_SECS).await;
@@ -306,6 +318,14 @@ async fn docker(args: &[&str], timeout_secs: u64) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_copy_is_written_out_plain() {
+        let args = backup_args("dovecot", "a@example.com", "/tmp/gxmig/a@example.com");
+        let line = args.join(" ");
+        assert!(line.contains("-o plugin/zlib_save= -o plugin/mail_crypt_save_version=0 -o mail_attachment_dir= backup -u a@example.com"), "{line}");
+        assert_eq!(args.last().unwrap(), "maildir:/tmp/gxmig/a@example.com");
+    }
+
     use super::*;
 
     fn container(name: &str, image: &str) -> pb::Container {

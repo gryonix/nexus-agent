@@ -452,7 +452,10 @@ name = "gryonixnexusd"
 # can show where Stalwart's own admin is and the login saved for it.
 # 26.12.12-4 — Stalwart gets the autoconfig and autodiscover addresses mail apps
 # ask for their settings on, after an install and after a migration finishes.
-version = "26.12.12-4"
+# 26.12.12-5 — the Stalwart site opens the paths mail apps use (JMAP, DAV, sign-in)
+# outside the VPN; the web pages stay behind it.
+# 26.12.12-6 — a mail copy out of mailcow is written plain, not encrypted and compressed.
+version = "26.12.12-6"
 edition = "2021"
 rust-version = "1.75"
 publish = false

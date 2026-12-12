@@ -147,8 +147,29 @@ pub fn firewall_ports() -> Vec<FirewallPort> {
     ]
 }
 
+/// Paths apps call, open outside the VPN
+pub const SYNC_PATHS: &[&str] = &[
+    "/jmap",
+    "/jmap/*",
+    "/.well-known/jmap",
+    "/dav",
+    "/dav/*",
+    "/.well-known/caldav",
+    "/.well-known/carddav",
+    "/login",
+    "/device",
+    "/auth/*",
+    "/api/auth",
+    "/api/auth/client",
+    "/.well-known/oauth-authorization-server",
+    "/.well-known/openid-configuration",
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/user-agent-configuration.json",
+];
+
 pub fn web_ingress(input: &Input) -> WebIngress {
-    WebIngress { hostname: hostname(input), upstream_port: WEB_UI_PORT, admin_guard: true, upstream_https: false, public_paths: Vec::new() }
+    let public_paths = SYNC_PATHS.iter().map(|path| path.to_string()).collect();
+    WebIngress { hostname: hostname(input), upstream_port: WEB_UI_PORT, admin_guard: true, upstream_https: false, public_paths }
 }
 
 pub fn caddy_site_names(input: &Input) -> Vec<String> {
@@ -171,7 +192,20 @@ pub fn autoconfig_site(names: &[String]) -> Option<String> {
 pub fn caddy_site(input: &Input) -> String {
     let ingress = web_ingress(input);
     let joined = caddy_site_names(input).join(", ");
-    caddy::site(SERVICE_ID, &joined, ingress.upstream_port, ingress.admin_guard, ingress.upstream_https, input.local_only)
+    if input.local_only {
+        return caddy::site(SERVICE_ID, &joined, ingress.upstream_port, ingress.admin_guard, ingress.upstream_https, true);
+    }
+    caddy::site_with_public_paths(
+        SERVICE_ID,
+        &joined,
+        ingress.upstream_port,
+        ingress.admin_guard,
+        ingress.upstream_https,
+        false,
+        false,
+        &ingress.public_paths,
+        false,
+    )
 }
 
 // ───────────────────────────── JMAP requests ─────────────────────────────
@@ -524,6 +558,27 @@ mod tests {
         assert_eq!(patch["services/webdav/hostname"], "mail.example.net");
         assert_eq!(patch["services/caldav/hostname"], "mail.box.local");
         assert!(patch.get("services/carddav/hostname").is_none());
+    }
+
+    #[test]
+    fn the_stalwart_site_opens_the_app_paths_and_guards_the_web_pages() {
+        let input = Input::default();
+        let site = caddy_site(&input);
+        assert!(site.contains("path /jmap /jmap/* /.well-known/jmap /dav /dav/*"), "{site}");
+        assert!(!site.contains("/admin") && !site.contains("/account"), "{site}");
+        let open = site.split("handle {").nth(1).unwrap();
+        assert!(open.contains("import /etc/caddy/gryonixnexus-admin-guard"), "{site}");
+    }
+
+    #[test]
+    fn the_app_can_close_and_open_the_stalwart_paths() {
+        let site = caddy_site(&Input::default());
+        let sites = crate::install::open_sites::open_sites(&site);
+        assert!(sites[0].editable && sites[0].paths.len() == SYNC_PATHS.len(), "{sites:?}");
+        let closed = crate::install::open_sites::with_open_paths(&site, SERVICE_ID, &[]).unwrap();
+        assert!(!closed.contains("@gryonixnexus_open"), "{closed}");
+        let again: Vec<String> = SYNC_PATHS.iter().map(|p| p.to_string()).collect();
+        assert_eq!(crate::install::open_sites::with_open_paths(&closed, SERVICE_ID, &again).unwrap(), site);
     }
 
     #[test]

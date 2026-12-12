@@ -136,7 +136,10 @@ def copy_user(account):
             totals["found"] += 1
             raw = open(file, "rb").read()
             key = header_key(raw[:65536])
-            if key in have:
+            if raw.startswith(b"CRYPTED") or raw[:4] == b"\x04\x22\x4d\x18":
+                totals["failed"] += 1
+                say("failure", user=user, folder=source, detail="the old engine wrote the message encrypted or compressed")
+            elif key in have:
                 totals["skipped"] += 1
             else:
                 stamp = imaplib.Time2Internaldate(os.path.getmtime(file))
