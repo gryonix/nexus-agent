@@ -16,15 +16,28 @@ def say(kind, **fields):
     print(json.dumps(dict(kind=kind, **fields), ensure_ascii=False), flush=True)
 
 
+# What every special folder is called when the target has none marked
+CANONICAL = {"\\Sent": "Sent", "\\Drafts": "Drafts", "\\Trash": "Trash", "\\Junk": "Junk", "\\Archive": "Archive"}
+
+
 def source_folders(maildir):
-    """Maildir++: INBOX is the root, every other folder is a '.'-prefixed directory"""
+    """Maildir++: INBOX is the root, every other folder is a '.'-prefixed directory.
+    A folders.json beside them (written by the exporter) gives the real names"""
     found = []
+    named = {}
+    listing = os.path.join(maildir, "folders.json")
+    if os.path.isfile(listing):
+        named = json.load(open(listing))
     if os.path.isdir(os.path.join(maildir, "cur")):
-        found.append(("INBOX", maildir))
+        found.append(("INBOX", maildir, ""))
     for entry in sorted(os.listdir(maildir)):
         path = os.path.join(maildir, entry)
         if entry.startswith(".") and os.path.isdir(os.path.join(path, "cur")):
-            found.append((entry[1:].replace(".", "/"), path))
+            info = named.get(entry)
+            if info:
+                found.append((info["name"].replace(info.get("delimiter") or "/", "/"), path, info.get("special", "")))
+            else:
+                found.append((entry[1:].replace(".", "/"), path, ""))
     return found
 
 
@@ -82,15 +95,19 @@ def server_folders(imap):
     return folders, delimiter
 
 
-def target_name(source, folders, delimiter):
+def target_name(source, folders, delimiter, special=""):
     if source.upper() == "INBOX":
         return "INBOX"
     leaf = source.lower()
-    for attribute, names in SPECIAL.items():
-        if leaf in names:
-            for name, attrs in folders.items():
-                if attribute.lower() in attrs.lower():
-                    return name
+    wanted = special or next((attribute for attribute, names in SPECIAL.items() if leaf in names), "")
+    if wanted:
+        for name, attrs in folders.items():
+            if wanted.lower() in attrs.lower():
+                return name
+        for name in folders:
+            if name.lower() == CANONICAL[wanted].lower():
+                return name
+        return CANONICAL[wanted]
     return delimiter.join(source.split("/"))
 
 
@@ -122,8 +139,9 @@ def copy_user(account):
     totals = dict(found=0, copied=0, skipped=0, failed=0)
     imap = connect(user, password)
     folders, delimiter = server_folders(imap)
-    for source, path in source_folders(maildir):
-        name = target_name(source, folders, delimiter)
+    expected = {}
+    for source, path, special in source_folders(maildir):
+        name = target_name(source, folders, delimiter, special)
         if name not in folders and name != "INBOX":
             status, _ = imap.create(quote(name))
             if status == "OK":
@@ -131,6 +149,9 @@ def copy_user(account):
                 folders[name] = ""
         have = existing_keys(imap, name)
         messages = list(source_messages(path))
+        names, count = expected.setdefault(name, ([], 0))
+        names.append(source)
+        expected[name] = (names, count + len(messages))
         done = 0
         for file, flags in messages:
             totals["found"] += 1
@@ -156,7 +177,8 @@ def copy_user(account):
             done += 1
             if done % 25 == 0 or done == len(messages):
                 say("progress", user=user, folder=source, done=done, total=len(messages))
-        say("folder", user=user, folder=source, target=name, messages=len(messages), present=count_in(imap, name))
+    for name, (names, count) in expected.items():
+        say("folder", user=user, folder=", ".join(names), target=name, messages=count, present=count_in(imap, name))
     imap.logout()
     return totals
 

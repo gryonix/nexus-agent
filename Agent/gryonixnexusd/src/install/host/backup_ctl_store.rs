@@ -72,6 +72,26 @@ pub fn rendered(stored: &Path) -> Option<String> {
     Some(super::provision::as_written(&backup_ctl::script(&input.to_host())))
 }
 
+pub fn forget(gone: &[&str]) {
+    if let Err(err) = forget_at(Path::new(INPUT_PATH), Path::new(backup_ctl::SCRIPT_PATH), gone) {
+        tracing::warn!(%err, "a removed service stays in the backup wrapper");
+    }
+}
+
+fn forget_at(stored: &Path, script: &Path, gone: &[&str]) -> std::io::Result<bool> {
+    let Ok(text) = std::fs::read_to_string(stored) else { return Ok(false) };
+    let mut input: StoredInput = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    let before = input.services.len();
+    input.services.retain(|id| !gone.contains(&id.as_str()));
+    if input.services.len() == before {
+        return Ok(false);
+    }
+    let body = serde_json::to_vec_pretty(&input).map_err(std::io::Error::other)?;
+    crate::util::write_file_atomic(stored, &body, 0o600)?;
+    refresh(stored, script)?;
+    Ok(true)
+}
+
 /// A newer agent brings a newer wrapper without a repair
 pub fn refresh_on_startup() {
     match refresh(Path::new(INPUT_PATH), Path::new(backup_ctl::SCRIPT_PATH)) {
@@ -139,6 +159,25 @@ mod tests {
         assert!(refresh(&stored, &script).unwrap());
         assert_eq!(std::fs::read_to_string(&script).unwrap(), rendered(&stored).unwrap());
         assert!(!refresh(&stored, &script).unwrap(), "a current wrapper is not written again");
+    }
+
+    #[test]
+    fn a_removed_service_leaves_the_stored_inputs_and_the_wrapper() {
+        let dir = scratch("forget");
+        let stored = dir.join("input.json");
+        let script = dir.join("backup-ctl.sh");
+        store_at(&stored, &host(&["docker-mailserver", "stalwart", "nextcloud"])).unwrap();
+        std::fs::write(&script, "#!/bin/bash\necho old\n").unwrap();
+        assert!(refresh(&stored, &script).unwrap());
+        assert!(std::fs::read_to_string(&script).unwrap().contains("docker-mailserver"));
+
+        assert!(forget_at(&stored, &script, &["docker-mailserver"]).unwrap());
+        let kept: StoredInput = serde_json::from_str(&std::fs::read_to_string(&stored).unwrap()).unwrap();
+        assert_eq!(kept.services, ["stalwart", "nextcloud"]);
+        assert!(!std::fs::read_to_string(&script).unwrap().contains("docker-mailserver"), "the wrapper is written anew");
+
+        assert!(!forget_at(&stored, &script, &["docker-mailserver"]).unwrap(), "a second removal changes nothing");
+        assert!(!forget_at(&dir.join("missing.json"), &script, &["stalwart"]).unwrap());
     }
 
     #[test]

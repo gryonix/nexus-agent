@@ -455,7 +455,8 @@ name = "gryonixnexusd"
 # 26.12.12-5 — the Stalwart site opens the paths mail apps use (JMAP, DAV, sign-in)
 # outside the VPN; the web pages stay behind it.
 # 26.12.12-6 — a mail copy out of mailcow is written plain, not encrypted and compressed.
-version = "26.12.12-6"
+# 26.12.14-1 — mail moves between any two of the four mail engines; Stalwart can be the old one.
+version = "26.12.14-1"
 edition = "2021"
 rust-version = "1.75"
 publish = false

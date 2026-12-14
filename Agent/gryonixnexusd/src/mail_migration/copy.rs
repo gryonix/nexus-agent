@@ -9,10 +9,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use super::state::{self, Stage, State};
 use super::Sink;
-use crate::install::mail::stalwart;
-use crate::{discover, pb};
+use crate::install::execute::mail_trial;
+use crate::install::firewall;
+use crate::{discover, mailbox, pb};
 
 const IMPORTER: &str = include_str!("importer.py");
+const EXPORTER: &str = include_str!("exporter.py");
+const STALWART_IMAPS_PORT: u16 = 993;
 const IMPORTER_IMAGE: &str = "python:3.13-alpine";
 const IMAP_HOST: &str = "127.0.0.1";
 const EXPORT_ROOT: &str = "/tmp/gxmig";
@@ -57,6 +60,21 @@ pub fn pick_container(from: &str, containers: &[pb::Container], role: Role) -> O
     found.map(|c| c.name.clone())
 }
 
+/// Where the old engine's mail is read from
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    /// The container that runs Dovecot; `doveadm backup` writes a Maildir
+    Dovecot(String),
+    Stalwart,
+}
+
+async fn source_of(from: &str) -> Result<Source, String> {
+    if from == "stalwart" {
+        return Ok(Source::Stalwart);
+    }
+    Ok(Source::Dovecot(dovecot_container(from).await?))
+}
+
 /// Stops the old engine taking in new mail from outside
 pub async fn quiesce(from: &str) -> Result<(), String> {
     intake(from, false).await
@@ -67,6 +85,12 @@ pub async fn unquiesce(from: &str) -> Result<(), String> {
 }
 
 async fn intake(from: &str, open: bool) -> Result<(), String> {
+    if from == "stalwart" {
+        let label = discover::known_service_id(from).ok_or("the old engine is unknown")?;
+        let ports: Vec<firewall::Port> =
+            crate::install::execute::mail_engine_ports(label).into_iter().filter(|port| open || port.port != 25).collect();
+        return firewall::apply_service_ports(label, &ports).await.map(|_| ());
+    }
     let service = discover::service_snapshot(from)
         .await
         .map_err(|err| err.to_string())?
@@ -102,13 +126,16 @@ impl Outcome {
 
 /// Copies every mailbox and records what matched
 pub async fn copy_all(sink: &Sink, saved: &mut State) -> Result<(), String> {
-    let container = dovecot_container(&saved.from).await?;
+    let source = source_of(&saved.from).await?;
+    let port = mail_trial::imap_port(&saved.to).ok_or_else(|| format!("{} cannot receive mail from another engine", saved.to))?;
     let work = state::work_dir();
     prepare_work(&work)?;
     sink.step("preparing the copy tool").await;
     docker(&["pull", "-q", IMPORTER_IMAGE], IMPORT_TIMEOUT_SECS).await?;
-    docker(&["exec", "-u", "root", &container, "sh", "-c", &format!("mkdir -p {EXPORT_ROOT} && chmod 1777 {EXPORT_ROOT}")], QUICK_TIMEOUT_SECS)
-        .await?;
+    if let Source::Dovecot(container) = &source {
+        docker(&["exec", "-u", "root", container, "sh", "-c", &format!("mkdir -p {EXPORT_ROOT} && chmod 1777 {EXPORT_ROOT}")], QUICK_TIMEOUT_SECS)
+            .await?;
+    }
 
     let total = saved.mailboxes.len();
     for index in 0..total {
@@ -119,7 +146,7 @@ pub async fn copy_all(sink: &Sink, saved: &mut State) -> Result<(), String> {
             continue;
         };
         sink.step(format!("copying {address} ({} of {total})", index + 1)).await;
-        let outcome = copy_one(sink, &container, &work, &address, &password).await;
+        let outcome = copy_one(sink, &source, &work, &address, &password, port).await;
         let entry = &mut saved.mailboxes[index];
         match outcome {
             Ok(outcome) => {
@@ -135,7 +162,9 @@ pub async fn copy_all(sink: &Sink, saved: &mut State) -> Result<(), String> {
         }
         state::save(saved)?;
     }
-    let _ = docker(&["exec", "-u", "root", &container, "rm", "-rf", EXPORT_ROOT], QUICK_TIMEOUT_SECS).await;
+    if let Source::Dovecot(container) = &source {
+        let _ = docker(&["exec", "-u", "root", container, "rm", "-rf", EXPORT_ROOT], QUICK_TIMEOUT_SECS).await;
+    }
     let _ = std::fs::remove_dir_all(&work);
 
     let all_verified = saved.mailboxes.iter().all(|entry| entry.verified);
@@ -154,6 +183,8 @@ fn prepare_work(work: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(work);
     std::fs::create_dir_all(work.join("export")).map_err(|err| format!("could not create {}: {err}", work.display()))?;
     crate::util::write_file_atomic(&work.join("importer.py"), IMPORTER.as_bytes(), 0o644)
+        .map_err(|err| format!("could not write the copy tool: {err}"))?;
+    crate::util::write_file_atomic(&work.join("exporter.py"), EXPORTER.as_bytes(), 0o644)
         .map_err(|err| format!("could not write the copy tool: {err}"))
 }
 
@@ -168,7 +199,18 @@ fn backup_args(container: &str, address: &str, inside: &str) -> Vec<String> {
     args
 }
 
-async fn copy_one(sink: &Sink, container: &str, work: &Path, address: &str, password: &str) -> Result<Outcome, String> {
+async fn copy_one(sink: &Sink, source: &Source, work: &Path, address: &str, password: &str, port: u16) -> Result<Outcome, String> {
+    let container = match source {
+        Source::Dovecot(container) => container.as_str(),
+        Source::Stalwart => {
+            let outside = work.join("export").join(address);
+            let _ = std::fs::remove_dir_all(&outside);
+            export_stalwart(work, address).await?;
+            let outcome = import(sink, work, address, password, port).await;
+            let _ = std::fs::remove_dir_all(&outside);
+            return outcome;
+        }
+    };
     let inside = format!("{EXPORT_ROOT}/{address}");
     let outside = work.join("export").join(address);
     let _ = docker(&["exec", "-u", "root", container, "rm", "-rf", &inside], QUICK_TIMEOUT_SECS).await;
@@ -182,17 +224,59 @@ async fn copy_one(sink: &Sink, container: &str, work: &Path, address: &str, pass
     let _ = docker(&["exec", "-u", "root", container, "rm", "-rf", &inside], QUICK_TIMEOUT_SECS).await;
     carried.map_err(|why| format!("could not carry the mailbox out of the old engine: {why}"))?;
 
-    let outcome = import(sink, work, address, password).await;
+    let outcome = import(sink, work, address, password, port).await;
     let _ = std::fs::remove_dir_all(&outside);
     outcome
 }
 
-async fn import(sink: &Sink, work: &Path, address: &str, password: &str) -> Result<Outcome, String> {
+async fn export_stalwart(work: &Path, address: &str) -> Result<(), String> {
+    let (admin, admin_password) =
+        mailbox::stalwart_admin_login().await.ok_or("Stalwart has no saved administrator login, so its mail cannot be read")?;
+    let config = serde_json::json!({
+        "host": IMAP_HOST,
+        "port": STALWART_IMAPS_PORT,
+        "root": "/export",
+        "accounts": [{"user": address, "login": format!("{address}%{admin}"), "password": admin_password, "dir": address}],
+    })
+    .to_string();
+    let export = work.join("export");
+    let script = work.join("exporter.py");
+    let mut child = tokio::process::Command::new("docker")
+        .args(["run", "--rm", "-i", "--network", "host"])
+        .arg("-v")
+        .arg(format!("{}:/export", export.display()))
+        .arg("-v")
+        .arg(format!("{}:/exporter.py:ro", script.display()))
+        .args([IMPORTER_IMAGE, "python", "/exporter.py"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| format!("could not run the export tool: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(config.as_bytes()).await.map_err(|err| format!("could not start the export tool: {err}"))?;
+        stdin.shutdown().await.map_err(|err| format!("could not start the export tool: {err}"))?;
+    }
+    let output = tokio::time::timeout(Duration::from_secs(EXPORT_TIMEOUT_SECS), child.wait_with_output())
+        .await
+        .map_err(|_| "reading the mailbox took too long and was stopped".to_string())?
+        .map_err(|err| format!("the export tool did not finish: {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let detail = text.lines().rev().find_map(|line| serde_json::from_str::<Value>(line).ok().and_then(|v| v["detail"].as_str().map(str::to_string)));
+    let tail = detail.unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).trim().chars().take(200).collect());
+    Err(format!("Stalwart could not give the mailbox: {tail}"))
+}
+
+async fn import(sink: &Sink, work: &Path, address: &str, password: &str, port: u16) -> Result<Outcome, String> {
     let export = work.join("export");
     let script = work.join("importer.py");
     let config = serde_json::json!({
         "host": IMAP_HOST,
-        "port": stalwart::STAGING_IMAP_PORT,
+        "port": port,
         "root": "/export",
         "accounts": [{"user": address, "password": password, "dir": address}],
     })

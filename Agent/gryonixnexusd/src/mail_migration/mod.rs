@@ -10,15 +10,14 @@ use hyper::StatusCode;
 use tokio::sync::mpsc::Sender;
 
 use crate::api::{connect_error, envelope, error_trailer, stream_response, Codec, Resp};
+use crate::install::execute::mail_trial;
 use crate::install::{execute, firewall};
 use crate::{discover, mailbox, pb};
 use state::{Mailbox, Stage, State};
 
 pub use state::serving_engine;
 
-/// The engines mail can be moved away from
-const SOURCES: [&str; 3] = ["mailcow", "mailu", "docker-mailserver"];
-const TARGET: &str = "stalwart";
+const ENGINES: [&str; 4] = ["mailcow", "mailu", "docker-mailserver", "stalwart"];
 
 /// One compose project's stop or start
 const PROJECT_TIMEOUT_SECS: u64 = 300;
@@ -80,7 +79,7 @@ pub async fn take_passwords(codec: Codec, _req: pb::TakeMailMigrationPasswordsRe
 
 /// The engine's web admin login
 pub async fn engine_admin(codec: Codec, req: pb::GetMailEngineAdminRequest) -> Resp {
-    if req.service_id != TARGET {
+    if req.service_id != "stalwart" {
         return Refusal(format!("'{}' has no saved administrator login", truncate(&req.service_id))).response();
     }
     let Some((username, password)) = mailbox::stalwart_admin_login().await else {
@@ -129,12 +128,13 @@ pub fn check_step(step: pb::MailMigrationStep, state: Option<&State>, from: &str
     match (step, stage) {
         (Step::Unspecified, _) => Err(Refusal("the step is required".to_string())),
         (Step::Start, Some(_)) => Err(Refusal("a mail migration is already under way".to_string())),
-        (Step::Start, None) if !SOURCES.contains(&from) => {
+        (Step::Start, None) if !ENGINES.contains(&from) => {
             Err(Refusal(format!("mail cannot be moved away from '{}'", truncate(from))))
         }
-        (Step::Start, None) if to != TARGET => {
+        (Step::Start, None) if !ENGINES.contains(&to) => {
             Err(Refusal(format!("mail cannot be moved to '{}'", truncate(to))))
         }
+        (Step::Start, None) if from == to => Err(Refusal("the old and the new engine are the same".to_string())),
         (Step::Start, None) => Ok(()),
         (_, None) => Err(Refusal("no mail migration has been started".to_string())),
         (Step::Copy, Some(Stage::Started | Stage::Copied)) => Ok(()),
@@ -262,7 +262,7 @@ async fn start(sink: &Sink, from: &str, to: &str) -> Result<(), String> {
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("{to} has no directory on this server"))?;
-    if execute::read_stalwart_plan(&directory).is_none() {
+    if !mail_trial::is_trial(to, &directory) {
         return Err(format!("{to} was not installed as a trial for a migration"));
     }
 
@@ -294,8 +294,14 @@ async fn start(sink: &Sink, from: &str, to: &str) -> Result<(), String> {
         .into_iter()
         .map(|mailbox| mailbox.address.to_lowercase())
         .collect();
+    let admin = engine_admin_login(to).await;
     let mut passwords = Vec::new();
     for address in &addresses {
+        if let Some(password) = admin_password_for(&admin, address) {
+            sink.step(format!("{address} is the new engine's administrator: its password stays")).await;
+            passwords.push(state::Password { address: address.clone(), password });
+            continue;
+        }
         let password = state::new_password()?;
         sink.step(format!("creating the mailbox {address}")).await;
         let outcome = if existing.contains(address) {
@@ -333,13 +339,29 @@ async fn copy_step(sink: &Sink) -> Result<(), String> {
     copy::copy_all(sink, &mut saved).await
 }
 
+async fn engine_admin_login(engine: &str) -> Option<(String, String)> {
+    if engine != "stalwart" {
+        return None;
+    }
+    mailbox::stalwart_admin_login().await
+}
+
+fn admin_password_for(admin: &Option<(String, String)>, address: &str) -> Option<String> {
+    admin.as_ref().filter(|(user, _)| user.eq_ignore_ascii_case(address)).map(|(_, password)| password.clone())
+}
+
 async fn renew_passwords(saved: &mut State) -> Result<(), String> {
     let new = mailbox::engine_for(&saved.to)
         .await
         .map_err(|failure| failure.describe())?
         .ok_or("the new engine is not installed")?;
+    let admin = engine_admin_login(&saved.to).await;
     let mut passwords = Vec::new();
     for entry in &saved.mailboxes {
+        if let Some(password) = admin_password_for(&admin, &entry.address) {
+            passwords.push(state::Password { address: entry.address.clone(), password });
+            continue;
+        }
         let password = state::new_password()?;
         new.set_password(&entry.address, &password)
             .await
@@ -359,18 +381,20 @@ async fn finalize(sink: &Sink) -> Result<(), String> {
         .await
         .map_err(|err| err.to_string())?
         .ok_or("the new engine has no directory on this server")?;
-    let plan = execute::read_stalwart_plan(&directory).ok_or("the new engine's plan for going live is missing")?;
+    if !mail_trial::is_trial(&saved.to, &directory) {
+        return Err("the new engine's plan for going live is missing".to_string());
+    }
 
     sink.step("closing the old engine's mail intake").await;
     copy::quiesce(&saved.from).await?;
     saved.quiesced = true;
     state::save(&mut saved)?;
-    let outcome = switch_over(sink, &mut saved, &plan).await;
+    let outcome = switch_over(sink, &mut saved, &directory).await;
     match outcome {
         Ok(()) => Ok(()),
         Err(why) => {
             sink.step(format!("the switch failed ({why}); going back to the old engine")).await;
-            if let Err(second) = put_back(sink, &mut saved, &plan, false).await {
+            if let Err(second) = put_back(sink, &mut saved, &directory, false).await {
                 return Err(format!("{why}; going back also failed: {second}"));
             }
             Err(format!("{why}. The old engine is serving mail again."))
@@ -378,7 +402,7 @@ async fn finalize(sink: &Sink) -> Result<(), String> {
     }
 }
 
-async fn switch_over(sink: &Sink, saved: &mut State, plan: &crate::install::mail::stalwart::StagingPlan) -> Result<(), String> {
+async fn switch_over(sink: &Sink, saved: &mut State, directory: &std::path::Path) -> Result<(), String> {
     sink.step("copying the last mail").await;
     copy::copy_all(sink, saved).await?;
     if saved.stage != Stage::Copied {
@@ -394,13 +418,14 @@ async fn switch_over(sink: &Sink, saved: &mut State, plan: &crate::install::mail
     state::save_sites(&blocks)?;
 
     sink.step("stopping the old engine").await;
+    mail_trial::set_cert_sync(&saved.from, false).await;
     set_projects(&saved.from, "stop").await?;
     let label = discover::known_service_id(&saved.from).ok_or("the old engine is unknown")?;
     firewall::apply_service_ports(label, &[]).await?;
     execute::forget_service_sites(&saved.from).await?;
 
     sink.step("opening the mail ports and the web address of the new engine").await;
-    execute::stalwart_go_live(plan).await?;
+    mail_trial::go_live_of(&saved.to, directory).await?;
 
     saved.stage = Stage::Finalized;
     saved.passwords.clear();
@@ -418,8 +443,7 @@ async fn rollback(sink: &Sink) -> Result<(), String> {
         .await
         .map_err(|err| err.to_string())?
         .ok_or("the new engine has no directory on this server")?;
-    let plan = execute::read_stalwart_plan(&directory).ok_or("the new engine's plan is missing")?;
-    put_back(sink, &mut saved, &plan, true).await?;
+    put_back(sink, &mut saved, &directory, true).await?;
     sink.step("the old engine serves mail again; mail that reached the new one stays there").await;
     Ok(())
 }
@@ -427,12 +451,12 @@ async fn rollback(sink: &Sink) -> Result<(), String> {
 async fn put_back(
     sink: &Sink,
     saved: &mut State,
-    plan: &crate::install::mail::stalwart::StagingPlan,
+    directory: &std::path::Path,
     was_finalized: bool,
 ) -> Result<(), String> {
     let mut failures: Vec<String> = Vec::new();
     sink.step("taking the new engine off the public ports").await;
-    if let Err(why) = execute::stalwart_back_to_trial(plan).await {
+    if let Err(why) = mail_trial::back_to_trial_of(&saved.to, directory).await {
         failures.push(why);
     }
     sink.step("starting the old engine").await;
@@ -443,6 +467,7 @@ async fn put_back(
     if let Err(why) = copy::unquiesce(&saved.from).await {
         failures.push(why);
     }
+    mail_trial::set_cert_sync(&saved.from, true).await;
     if let Some(label) = discover::known_service_id(&saved.from) {
         if let Err(why) = firewall::apply_service_ports(label, &execute::mail_engine_ports(label)).await {
             failures.push(why);
@@ -531,7 +556,26 @@ mod tests {
         assert!(check_step(Start, None, "mailu", "stalwart").is_ok());
         assert!(check_step(Start, None, "docker-mailserver", "stalwart").is_ok());
         assert!(check_step(Start, None, "vaultwarden", "stalwart").is_err());
-        assert!(check_step(Start, None, "mailcow", "mailu").is_err());
+        assert!(check_step(Start, None, "stalwart", "vaultwarden").is_err());
+    }
+
+    #[test]
+    fn any_two_different_engines_can_be_moved_between() {
+        use pb::MailMigrationStep::Start;
+        for from in ENGINES {
+            for to in ENGINES {
+                let outcome = check_step(Start, None, from, to);
+                assert_eq!(outcome.is_ok(), from != to, "{from} -> {to}: {outcome:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_administrators_mailbox_keeps_its_password() {
+        let admin = Some(("Admin@Example.com".to_string(), "secret".to_string()));
+        assert_eq!(admin_password_for(&admin, "admin@example.com").as_deref(), Some("secret"));
+        assert_eq!(admin_password_for(&admin, "u1@example.com"), None);
+        assert_eq!(admin_password_for(&None, "admin@example.com"), None);
     }
 
     #[test]

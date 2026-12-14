@@ -14,6 +14,8 @@ pub const CONTAINER: &str = "mailserver";
 pub const WEBMAIL_CONTAINER: &str = "mailserver-webmail";
 /// Loopback port Caddy proxies the webmail to
 pub const WEB_UI_PORT: u16 = 8086;
+/// Where a trial install answers IMAPS, on this host only
+pub const STAGING_IMAP_PORT: u16 = 8994;
 
 /// `DockerMailserverService.certSyncScriptPath` / `.certSyncUnit`
 pub const CERT_SYNC_SCRIPT_PATH: &str = "/opt/gryonixnexus-dms-cert-sync.sh";
@@ -108,10 +110,26 @@ pub fn dkim_config_args(domain: &str) -> Vec<String> {
 
 /// A byte-exact port of `DockerMailserverService.composeFile(_:).composeContents`
 pub fn compose_contents(input: &Input) -> String {
+    compose_with_ports(input, false)
+}
+
+pub fn staging_compose_contents(input: &Input) -> String {
+    compose_with_ports(input, true)
+}
+
+fn mail_port_lines(staging: bool) -> String {
+    if staging {
+        return format!("      - \"127.0.0.1:{STAGING_IMAP_PORT}:993\"\n");
+    }
+    ["25:25", "143:143", "465:465", "587:587", "993:993", "4190:4190"].iter().map(|port| format!("      - \"{port}\"\n")).collect()
+}
+
+fn compose_with_ports(input: &Input, staging: bool) -> String {
+    let mail_ports = mail_port_lines(staging);
     let path = &input.docker_mailserver_path;
     let hostname = hostname(input);
     format!(
-        "services:\n  mailserver:\n    image: {IMAGE}\n    container_name: {CONTAINER}\n    hostname: {hostname}\n    restart: unless-stopped\n    env_file: .env\n    # Every client port, including the STARTTLS pair. This engine\n    # serves them all, so opening them is honest here.\n    ports:\n      - \"25:25\"\n      - \"143:143\"\n      - \"465:465\"\n      - \"587:587\"\n      - \"993:993\"\n      - \"4190:4190\"\n    volumes:\n      - {path}/mail-data:/var/mail\n      - {path}/mail-state:/var/mail-state\n      - {path}/mail-logs:/var/log/mail\n      - {path}/config:/tmp/docker-mailserver\n      - {path}/certs:/etc/gryonixnexus-certs:ro\n      - /etc/localtime:/etc/localtime:ro\n    # The container answers to its own certificate name INSIDE the\n    # compose network. Roundcube verifies the peer name (PHP does\n    # by default and Roundcube leaves imap_conn_options unset), so\n    # connecting to `mailserver` failed against a certificate\n    # issued for {hostname}. Aliasing here fixes\n    # the name instead of switching verification off.\n    networks:\n      default:\n        aliases:\n          - {hostname}\n    # Postfix and Dovecot change kernel-visible limits and need to\n    # drop privileges themselves; this is the capability set\n    # upstream documents for a non-privileged run.\n    cap_add:\n      - NET_ADMIN\n    stop_grace_period: 1m\n  webmail:\n    image: {WEBMAIL_IMAGE}\n    container_name: {WEBMAIL_CONTAINER}\n    restart: unless-stopped\n    depends_on:\n      - mailserver\n    environment:\n      # The mail container's alias, not its service name: this\n      # name is what the certificate is issued for, and the\n      # connection is verified. It still resolves inside the\n      # compose network, so the traffic never leaves the host and\n      # never touches the published ports.\n      ROUNDCUBEMAIL_DEFAULT_HOST: ssl://{hostname}\n      ROUNDCUBEMAIL_DEFAULT_PORT: \"993\"\n      ROUNDCUBEMAIL_SMTP_SERVER: tls://{hostname}\n      ROUNDCUBEMAIL_SMTP_PORT: \"587\"\n      ROUNDCUBEMAIL_PLUGINS: archive,zipdownload,managesieve\n      ROUNDCUBEMAIL_UPLOAD_MAX_FILESIZE: 25M\n    volumes:\n      - {path}/webmail:/var/roundcube/config\n      # /var/roundcube/db is where the image puts its sqlite file\n      # (ROUNDCUBEMAIL_DB_DIR); mounted anywhere else the database\n      # stays in the container layer and every recreate throws\n      # away the users' settings, contacts and address book.\n      - {path}/webmail-db:/var/roundcube/db\n    ports:\n      # Loopback only: Caddy terminates TLS in front of it, which\n      # also puts it under the lockdown guard like every other UI.\n      - \"127.0.0.1:{WEB_UI_PORT}:80\""
+        "services:\n  mailserver:\n    image: {IMAGE}\n    container_name: {CONTAINER}\n    hostname: {hostname}\n    restart: unless-stopped\n    env_file: .env\n    # Every client port, including the STARTTLS pair. This engine\n    # serves them all, so opening them is honest here.\n    ports:\n{mail_ports}    volumes:\n      - {path}/mail-data:/var/mail\n      - {path}/mail-state:/var/mail-state\n      - {path}/mail-logs:/var/log/mail\n      - {path}/config:/tmp/docker-mailserver\n      - {path}/certs:/etc/gryonixnexus-certs:ro\n      - /etc/localtime:/etc/localtime:ro\n    # The container answers to its own certificate name INSIDE the\n    # compose network. Roundcube verifies the peer name (PHP does\n    # by default and Roundcube leaves imap_conn_options unset), so\n    # connecting to `mailserver` failed against a certificate\n    # issued for {hostname}. Aliasing here fixes\n    # the name instead of switching verification off.\n    networks:\n      default:\n        aliases:\n          - {hostname}\n    # Postfix and Dovecot change kernel-visible limits and need to\n    # drop privileges themselves; this is the capability set\n    # upstream documents for a non-privileged run.\n    cap_add:\n      - NET_ADMIN\n    stop_grace_period: 1m\n  webmail:\n    image: {WEBMAIL_IMAGE}\n    container_name: {WEBMAIL_CONTAINER}\n    restart: unless-stopped\n    depends_on:\n      - mailserver\n    environment:\n      # The mail container's alias, not its service name: this\n      # name is what the certificate is issued for, and the\n      # connection is verified. It still resolves inside the\n      # compose network, so the traffic never leaves the host and\n      # never touches the published ports.\n      ROUNDCUBEMAIL_DEFAULT_HOST: ssl://{hostname}\n      ROUNDCUBEMAIL_DEFAULT_PORT: \"993\"\n      ROUNDCUBEMAIL_SMTP_SERVER: tls://{hostname}\n      ROUNDCUBEMAIL_SMTP_PORT: \"587\"\n      ROUNDCUBEMAIL_PLUGINS: archive,zipdownload,managesieve\n      ROUNDCUBEMAIL_UPLOAD_MAX_FILESIZE: 25M\n    volumes:\n      - {path}/webmail:/var/roundcube/config\n      # /var/roundcube/db is where the image puts its sqlite file\n      # (ROUNDCUBEMAIL_DB_DIR); mounted anywhere else the database\n      # stays in the container layer and every recreate throws\n      # away the users' settings, contacts and address book.\n      - {path}/webmail-db:/var/roundcube/db\n    ports:\n      # Loopback only: Caddy terminates TLS in front of it, which\n      # also puts it under the lockdown guard like every other UI.\n      - \"127.0.0.1:{WEB_UI_PORT}:80\""
     )
 }
 

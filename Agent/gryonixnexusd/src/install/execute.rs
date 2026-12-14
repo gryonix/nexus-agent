@@ -60,6 +60,7 @@ use super::uxplay;
 use super::odio;
 use super::jellyfin;
 use super::minecraft;
+pub(crate) mod mail_trial;
 use super::mail::dockermailserver as dms;
 use super::mail::mailcow;
 use super::mail::mailu;
@@ -991,7 +992,7 @@ fn add_on_without_the_hub(label: &str, installed: &[String]) -> Option<&'static 
     }
 }
 
-async fn free_mailu_subnet(wanted: &str) -> Option<String> {
+async fn free_subnet(own_network: &str, wanted: &str) -> Option<String> {
     let docker = docker_bin();
     let listed = tokio::process::Command::new(&docker).args(["network", "ls", "-q"]).output().await.ok()?;
     let mut args = vec!["network".to_string(), "inspect".to_string(), "-f".to_string()];
@@ -1000,6 +1001,7 @@ async fn free_mailu_subnet(wanted: &str) -> Option<String> {
     let networks = tokio::process::Command::new(&docker).args(&args).output().await.ok()?;
     let routes = tokio::process::Command::new("ip").args(["-4", "route", "show"]).output().await.ok()?;
     crate::install::mail::subnet::choose(
+        own_network,
         wanted,
         &String::from_utf8_lossy(&networks.stdout),
         &String::from_utf8_lossy(&routes.stdout),
@@ -1149,10 +1151,10 @@ fn build_input(req: &pb::InstallServiceRequest) -> Result<Input, String> {
     };
     apply_paths(&mut input, req)?;
     if req.staging {
-        if req.service_id != "stalwart" {
-            return Err("only Stalwart can be installed as a trial beside another mail engine".to_string());
+        if !matches!(req.service_id.as_str(), "stalwart" | "docker-mailserver" | "mailu" | "mailcow") {
+            return Err("only a mail engine can be installed as a trial beside another mail engine".to_string());
         }
-        input.stalwart_staging = true;
+        input.mail_staging = true;
     }
     apply_usb_device(&mut input, req)?;
     apply_shairport(&mut input, req);
@@ -1463,6 +1465,7 @@ fn compose_text_of(label: &str, input: &Input) -> Option<String> {
         "cloudflared" => Some(cloudflared::compose_contents(input)),
         "tailscale-node" => Some(tailscale::compose_contents(input)),
         "headscale" => Some(headscale::compose_contents(input)),
+        "docker-mailserver" if input.mail_staging => Some(dms::staging_compose_contents(input)),
         "docker-mailserver" => Some(dms::compose_contents(input)),
         "forgejo" => Some(forgejo::compose_contents(input)),
         "gitlab" => Some(gitlab::compose_contents(input)),
@@ -1476,8 +1479,9 @@ fn compose_text_of(label: &str, input: &Input) -> Option<String> {
         "minecraft-java" => Some(minecraft::java_compose_contents(input)),
         "minecraft-bedrock" => Some(minecraft::bedrock_compose_contents(input)),
         "crafty-controller" => Some(crafty::compose_contents(input)),
+        "mailu" if input.mail_staging => Some(mailu::staging_compose_contents(input)),
         "mailu" => Some(mailu::compose_contents(input)),
-        "stalwart" if input.stalwart_staging => Some(stalwart::staging_compose_contents(input, false)),
+        "stalwart" if input.mail_staging => Some(stalwart::staging_compose_contents(input, false)),
         "stalwart" => Some(stalwart::compose_contents(input, false)),
         "nextcloud" => Some(nextcloud::compose_contents(input)),
         "passbolt" => Some(passbolt::compose_contents(input)),
@@ -1499,9 +1503,9 @@ pub(crate) fn mail_engine_ports(label: &str) -> Vec<firewall::Port> {
 fn published_public_ports(label: &str, input: &Input, protocols: &[panel::Protocol]) -> Vec<firewall::Port> {
     match label {
         "vpn" => protocols.iter().flat_map(|protocol| protocol.firewall_ports(input)).collect(),
+        "docker-mailserver" | "mailu" | "stalwart" | "mailcow" if input.mail_staging => Vec::new(),
         "docker-mailserver" => mail_firewall_ports(&dms::firewall_ports()),
         "mailu" => mail_firewall_ports(&mailu::firewall_ports()),
-        "stalwart" if input.stalwart_staging => Vec::new(),
         "stalwart" => mail_firewall_ports(&stalwart::firewall_ports()),
         "mailcow" => mail_firewall_ports(&mailcow::firewall_ports()),
         "forgejo" => forgejo::ssh_port(input).map(|port| vec![firewall::Port::tcp(port)]).unwrap_or_default(),
@@ -1657,7 +1661,7 @@ async fn prepare_install(
         input.installed_services.push(req.service_id.clone());
     }
     if label == "mailu" {
-        if let Some(subnet) = free_mailu_subnet(&input.mailu_subnet).await {
+        if let Some(subnet) = free_subnet("mailu_default", &input.mailu_subnet).await {
             input.mailu_subnet = subnet;
         }
     }
@@ -1690,7 +1694,7 @@ async fn refuse_conflicts(
         return Err(Rejection::PortsInUse(conflicts));
     }
 
-    let taken = if input.stalwart_staging { Vec::new() } else { site_name_conflicts(label, input) };
+    let taken = if input.mail_staging { Vec::new() } else { site_name_conflicts(label, input) };
     if !taken.is_empty() {
         return Err(Rejection::SiteNameTaken(taken));
     }
@@ -5522,7 +5526,8 @@ async fn install_docker_mailserver_steps(input: &Input, sink: &EventSink) -> Res
     create_dir_with_mode(&certs, 0o700).map_err(|err| format!("could not create {}: {err}", certs.display()))?;
 
     let compose_path = dir.join("docker-compose.yml");
-    write_managed_text(&compose_path, dms::compose_contents(input))
+    let compose = if input.mail_staging { dms::staging_compose_contents(input) } else { dms::compose_contents(input) };
+    write_managed_text(&compose_path, compose)
         .map_err(|err| format!("could not write {}: {err}", compose_path.display()))?;
 
     match write_env_if_absent(&dir, &dms::env_template(input)) {
@@ -5543,16 +5548,26 @@ async fn install_docker_mailserver_steps(input: &Input, sink: &EventSink) -> Res
     let _ = sink.step("starting Docker Mailserver").await;
     compose_up(dms::COMPOSE_PROJECT, &dir, sink).await?;
 
-    open_mail_firewall_ports(DMS_FIREWALL_LABEL, &dms::firewall_ports(), sink).await?;
-
-    install_cert_sync(input, sink).await?;
+    if !input.mail_staging {
+        open_mail_firewall_ports(DMS_FIREWALL_LABEL, &dms::firewall_ports(), sink).await?;
+        install_cert_sync(input, sink).await?;
+    }
     write_dms_management_scripts(input, sink)?;
     configure_dms(input, sink).await;
+    if input.mail_staging {
+        return finish_mail_trial("docker-mailserver", input, sink).await;
+    }
 
     write_caddy_site(&dms::caddy_site_names(input), &dms::caddy_site(input))?;
     reload_caddy(sink).await?;
 
     Ok(())
+}
+
+/// Saves the plan that finishing a trial install follows
+async fn finish_mail_trial(label: &str, input: &Input, sink: &EventSink) -> Result<(), String> {
+    let plan = mail_trial::plan_for(label, input).ok_or_else(|| format!("{label} cannot be installed as a trial"))?;
+    mail_trial::finish_trial(&plan, sink).await
 }
 
 fn mail_firewall_ports(ports: &[super::mail::FirewallPort]) -> Vec<firewall::Port> {
@@ -5606,7 +5621,8 @@ async fn install_mailu_steps(input: &Input, sink: &EventSink) -> Result<(), Stri
     }
 
     let compose_path = dir.join("docker-compose.yml");
-    write_managed_text(&compose_path, mailu::compose_contents(input))
+    let compose = if input.mail_staging { mailu::staging_compose_contents(input) } else { mailu::compose_contents(input) };
+    write_managed_text(&compose_path, compose)
         .map_err(|err| format!("could not write {}: {err}", compose_path.display()))?;
 
     match write_env_if_absent(&dir, &mailu::env_template(input)) {
@@ -5619,18 +5635,32 @@ async fn install_mailu_steps(input: &Input, sink: &EventSink) -> Result<(), Stri
         Err(err) => return Err(format!("could not write .env: {err}")),
     }
 
+    if input.mail_staging {
+        write_placeholder_cert_to(
+            &PathBuf::from(mailu::cert_pem_path(input)),
+            &PathBuf::from(mailu::key_pem_path(input)),
+            mailu::placeholder_cert_args(input),
+            sink,
+        )
+        .await;
+    }
+
     let _ = sink.step("pulling the Mailu images").await;
     run_docker_streaming(&compose_pull_args(mailu::COMPOSE_PROJECT, &dir), sink).await?;
     let _ = sink.step("starting Mailu").await;
     compose_up(mailu::COMPOSE_PROJECT, &dir, sink).await?;
 
-    open_mail_firewall_ports(MAILU_FIREWALL_LABEL, &mailu::firewall_ports(), sink).await?;
-
-    install_cert_sync_unit(&mailu_cert_sync_files(input), mailu::CERT_SYNC_SCRIPT_PATH, mailu::CERT_SYNC_UNIT, sink)
-        .await?;
+    if !input.mail_staging {
+        open_mail_firewall_ports(MAILU_FIREWALL_LABEL, &mailu::firewall_ports(), sink).await?;
+        install_cert_sync_unit(&mailu_cert_sync_files(input), mailu::CERT_SYNC_SCRIPT_PATH, mailu::CERT_SYNC_UNIT, sink)
+            .await?;
+    }
     write_managed_files(&mailu_management_files(input))?;
 
     configure_mailu(input, sink).await;
+    if input.mail_staging {
+        return finish_mail_trial("mailu", input, sink).await;
+    }
 
     write_caddy_site(&mailu::caddy_site_names(input), &mailu::caddy_site(input))?;
     reload_caddy(sink).await?;
@@ -5730,8 +5760,8 @@ async fn install_stalwart_steps(input: &Input, sink: &EventSink) -> Result<(), S
         configure_stalwart(input, &dir, &admin_path, &env_path, sink).await?;
     }
 
-    if input.stalwart_staging {
-        return finish_stalwart_staging(input, &dir, sink).await;
+    if input.mail_staging {
+        return finish_mail_staging(input, &dir, sink).await;
     }
     open_mail_firewall_ports(STALWART_FIREWALL_LABEL, &stalwart::firewall_ports(), sink).await?;
 
@@ -5805,14 +5835,14 @@ async fn configure_stalwart(input: &Input, dir: &Path, admin_path: &Path, env_pa
 }
 
 fn stalwart_compose(input: &Input, with_bootstrap_admin: bool) -> String {
-    if input.stalwart_staging {
+    if input.mail_staging {
         stalwart::staging_compose_contents(input, with_bootstrap_admin)
     } else {
         stalwart::compose_contents(input, with_bootstrap_admin)
     }
 }
 
-async fn finish_stalwart_staging(input: &Input, dir: &Path, sink: &EventSink) -> Result<(), String> {
+async fn finish_mail_staging(input: &Input, dir: &Path, sink: &EventSink) -> Result<(), String> {
     write_managed_files(&stalwart_management_files(input))?;
     let mut plan = stalwart::staging_plan(input);
     plan.files = stalwart_cert_sync_files(input)
@@ -5943,6 +5973,15 @@ async fn clone_beside_kept_data(dir: &Path, sink: &EventSink) -> Result<(), Stri
     git_streaming(&["-C", &dir.to_string_lossy(), "checkout", "HEAD", "--", "."], sink).await
 }
 
+fn write_mailcow_backup_script(dir: &Path) -> Result<(), String> {
+    let script = dir.join("bot-backup.sh");
+    if script.exists() {
+        return Ok(());
+    }
+    std::fs::write(&script, mailcow::BACKUP_SCRIPT).map_err(|err| format!("could not write {}: {err}", script.display()))?;
+    set_mode(&script, 0o755).map_err(|err| format!("could not set the mode of {}: {err}", script.display()))
+}
+
 async fn install_mailcow_steps(input: &Input, sink: &EventSink) -> Result<(), String> {
     let dir = PathBuf::from(&input.mailcow_path);
     let conf_path = PathBuf::from(mailcow::mailcow_conf_path(input));
@@ -5985,26 +6024,54 @@ async fn install_mailcow_steps(input: &Input, sink: &EventSink) -> Result<(), St
         }
     }
 
+    {
+        let conf = std::fs::read_to_string(&conf_path)
+            .map_err(|err| format!("could not read {}: {err}", conf_path.display()))?;
+        let prefix = mailcow::ipv4_network_prefix(&conf).unwrap_or_else(|| mailcow::DEFAULT_NETWORK_PREFIX.to_string());
+        let wanted = format!("{prefix}.0/24");
+        if let Some(chosen) = free_subnet(mailcow::NETWORK_NAME, &wanted).await.filter(|chosen| *chosen != wanted) {
+            if let Some(moved) = chosen.strip_suffix(".0/24") {
+                let _ = sink.step(format!("{wanted} is taken by another project; mailcow's network moves to {chosen}")).await;
+                std::fs::write(&conf_path, mailcow::with_network_prefix(&conf, moved))
+                    .map_err(|err| format!("could not write {}: {err}", conf_path.display()))?;
+            }
+        }
+    }
+
     chmod_recursive_a_plus_rx(&dir).map_err(|err| format!("could not fix up permissions under {}: {err}", dir.display()))?;
     set_mode(&conf_path, 0o600).map_err(|err| format!("could not set the mode of {}: {err}", conf_path.display()))?;
+
+    if input.mail_staging {
+        let conf = std::fs::read_to_string(&conf_path).map_err(|err| format!("could not read {}: {err}", conf_path.display()))?;
+        let patched = mailcow::apply_settings(&conf, &mailcow::staging_port_settings());
+        if patched != conf {
+            std::fs::write(&conf_path, patched).map_err(|err| format!("could not write {}: {err}", conf_path.display()))?;
+        }
+    }
 
     let _ = sink.step("pulling the Mailcow images").await;
     run_mailcow_compose_retrying(&dir, &["compose".to_string(), "pull".to_string(), "-q".to_string()], 4, sink).await?;
     let _ = sink.step("starting Mailcow").await;
     run_mailcow_compose_retrying(&dir, &["compose".to_string(), "up".to_string(), "-d".to_string()], 2, sink).await?;
 
-    open_mail_firewall_ports(MAILCOW_FIREWALL_LABEL, &mailcow::firewall_ports(), sink).await?;
+    if !input.mail_staging {
+        open_mail_firewall_ports(MAILCOW_FIREWALL_LABEL, &mailcow::firewall_ports(), sink).await?;
 
-    install_cert_sync_unit(
-        &mailcow_cert_sync_files(input),
-        mailcow::CERT_SYNC_SCRIPT_PATH,
-        mailcow::CERT_SYNC_UNIT,
-        sink,
-    )
-    .await?;
+        install_cert_sync_unit(
+            &mailcow_cert_sync_files(input),
+            mailcow::CERT_SYNC_SCRIPT_PATH,
+            mailcow::CERT_SYNC_UNIT,
+            sink,
+        )
+        .await?;
+    }
     write_managed_files(&mailcow_management_files(input))?;
+    write_mailcow_backup_script(&dir)?;
 
     provision_mailcow(input, &dir, sink).await;
+    if input.mail_staging {
+        return finish_mail_trial("mailcow", input, sink).await;
+    }
 
     write_caddy_site(&mailcow::caddy_site_names(input), &mailcow::caddy_site(input))?;
     write_autoconfig_site(&mailcow::mail_domains(input)).await?;
@@ -6340,12 +6407,15 @@ fn is_nonempty_file(path: &Path) -> bool {
 async fn write_placeholder_cert(input: &Input, sink: &EventSink) {
     let cert = PathBuf::from(dms::cert_pem_path(input));
     let key = PathBuf::from(dms::key_pem_path(input));
-    if is_nonempty_file(&cert) && is_nonempty_file(&key) {
+    write_placeholder_cert_to(&cert, &key, dms::placeholder_cert_args(input), sink).await;
+}
+
+async fn write_placeholder_cert_to(cert: &Path, key: &Path, args: Vec<String>, sink: &EventSink) {
+    if is_nonempty_file(cert) && is_nonempty_file(key) {
         return;
     }
 
     let _ = sink.step("writing a self-signed placeholder certificate so the engine can start").await;
-    let args = dms::placeholder_cert_args(input);
     let outcome = tokio::time::timeout(
         Duration::from_secs(OPENSSL_TIMEOUT_SECS),
         tokio::process::Command::new(openssl_bin())
@@ -6369,10 +6439,10 @@ async fn write_placeholder_cert(input: &Input, sink: &EventSink) {
             .await;
         return;
     }
-    if let Err(err) = set_mode(&cert, 0o644) {
+    if let Err(err) = set_mode(cert, 0o644) {
         let _ = sink.step(format!("could not set the mode of {}: {err}", cert.display())).await;
     }
-    if let Err(err) = set_mode(&key, 0o600) {
+    if let Err(err) = set_mode(key, 0o600) {
         let _ = sink.step(format!("could not set the mode of {}: {err}", key.display())).await;
     }
 }
