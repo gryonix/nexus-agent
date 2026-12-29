@@ -359,6 +359,18 @@ service Exposure {
   rpc ProbePublicPorts(ProbePublicPortsRequest) returns (ProbePublicPortsResponse);
   // The public key of the local certificate authority Caddy signs internal sites with.
   rpc GetLocalRootCA(GetLocalRootCARequest) returns (GetLocalRootCAResponse);
+  // The shared certificate authority Caddy signs internal sites with, if any.
+  rpc GetSharedCA(GetSharedCARequest) returns (SharedCAState);
+  // Makes Caddy sign internal sites with a shared intermediate; empty root undoes it.
+  rpc SetSharedCA(SetSharedCARequest) returns (SharedCAState);
+  // Signs a configuration profile with this server's public certificate.
+  rpc SignProfile(SignProfileRequest) returns (SignProfileResponse);
+  // Which of this server's channels offer a quantum-safe key exchange.
+  rpc GetPostQuantum(GetPostQuantumRequest) returns (PostQuantumState);
+  // Turns the quantum-safe key exchange of one channel on or off.
+  rpc SetPostQuantum(SetPostQuantumRequest) returns (PostQuantumState);
+  // The secret DNS-over-HTTPS address of a DNS filter, read from the Caddyfile.
+  rpc GetDohAddress(GetDohAddressRequest) returns (GetDohAddressResponse);
   // Sites that also answer at a .local name on the home network.
   rpc GetLocalAliases(GetLocalAliasesRequest) returns (LocalAliasesState);
   // Adds or removes a site's .local name; the answer is read back from the Caddyfile.
@@ -366,6 +378,50 @@ service Exposure {
   // Lets only private addresses reach these ports, Docker-published ones too.
   // An empty list removes the rules.
   rpc SetHomeOnlyPorts(SetHomeOnlyPortsRequest) returns (SetHomeOnlyPortsResponse);
+  // Who may reach one service, set in one call: the site guard, the ports and
+  // the home .local name follow the mode together. The answer lists every
+  // service the agent keeps a mode for, each read back from the live settings.
+  rpc SetAccess(SetAccessRequest) returns (AccessState);
+  rpc GetAccess(GetAccessRequest) returns (AccessState);
+}
+
+enum AccessMode {
+  ACCESS_MODE_UNSPECIFIED = 0;
+  // Home network only; VPN clients are refused at the site too.
+  ACCESS_MODE_HOME_ONLY = 1;
+  // Home network and the VPN; closed from the internet.
+  ACCESS_MODE_HOME_AND_VPN = 2;
+  // Open from the internet; the agent forgets the service.
+  ACCESS_MODE_INTERNET = 3;
+}
+
+message SetAccessRequest {
+  // The catalog id of the service.
+  string service = 1;
+  AccessMode mode = 2;
+  // Public names of the service's web sites.
+  repeated string hosts = 3;
+  // Ports the service publishes on the host.
+  repeated HomeOnlyPort ports = 4;
+}
+
+message GetAccessRequest {}
+
+message ServiceAccess {
+  string service = 1;
+  AccessMode mode = 2;
+  repeated string hosts = 3;
+  repeated HomeOnlyPort ports = 4;
+  // False when the live settings no longer match the mode.
+  bool in_sync = 5;
+  // Stable ids of what differs: "guard", "vpn_rule", "ports", "local_name".
+  repeated string problems = 6;
+  // The .local name each site answers at, for the sites that have one.
+  repeated LocalAlias local_names = 7;
+}
+
+message AccessState {
+  repeated ServiceAccess services = 1;
 }
 
 message HomeOnlyPort {
@@ -440,6 +496,19 @@ message ServiceNameSet {
   map<string, string> names = 1;
 }
 
+// App settings last applied on this server, shared by every device.
+service AppSettings {
+  // Stored values plus what the server serves now (DNS over HTTPS).
+  rpc GetAppSettings(GetAppSettingsRequest) returns (AppSettingValues);
+}
+
+message GetAppSettingsRequest {}
+
+message AppSettingValues {
+  // Setting key to value; secrets are never stored or returned.
+  map<string, string> values = 1;
+}
+
 // Sound hardware of the machine, for the AirPlay speaker.
 service Audio {
   // Playback devices ALSA knows, read from /proc/asound.
@@ -496,6 +565,63 @@ message ProbePublicPortsResponse {
 }
 
 message GetLocalRootCARequest {}
+
+message GetSharedCARequest {}
+
+message SetSharedCARequest {
+  // PEM of the shared root; empty returns to Caddy's own authority.
+  string root_pem = 1;
+  // PEM of this server's intermediate, signed by the root.
+  string intermediate_pem = 2;
+  // PEM of the intermediate's private key.
+  string intermediate_key_pem = 3;
+}
+
+message SharedCAState {
+  // PEM of the shared root; empty while Caddy uses its own.
+  string root_pem = 1;
+  // PEM of this server's intermediate.
+  string intermediate_pem = 2;
+}
+
+message SignProfileRequest {
+  // The unsigned profile, as XML property list bytes.
+  bytes profile = 1;
+}
+
+message GetPostQuantumRequest {}
+
+message SetPostQuantumRequest {
+  // "https" or "openvpn".
+  string channel = 1;
+  bool on = 2;
+}
+
+message PostQuantumState {
+  // Caddy offers X25519MLKEM768 to browsers and apps.
+  bool https = 1;
+  // OpenVPN offers X25519MLKEM768 on its control channel.
+  bool openvpn = 2;
+  // OpenVPN runs here, so its switch means something.
+  bool openvpn_installed = 3;
+}
+
+message SignProfileResponse {
+  // The signed profile; empty when no public certificate is here.
+  bytes signed = 1;
+  // The name the signing certificate was issued to.
+  string signer = 2;
+}
+
+message GetDohAddressRequest {
+  // Service id: "pihole" or "adguard-home".
+  string service = 1;
+}
+
+message GetDohAddressResponse {
+  // https://host/dns-query/secret; empty while DNS-over-HTTPS is off.
+  string url = 1;
+}
 
 message GetLocalAliasesRequest {}
 
@@ -848,6 +974,48 @@ service Dns {
   // state as re-read from the host, like every other mutating verb here.
   rpc SetDynamicDNS(SetDynamicDNSRequest) returns (DynamicDNSState);
   rpc GetDynamicDNS(GetDynamicDNSRequest) returns (DynamicDNSState);
+  // A service's A records, written with the token the host keeps, then the
+  // host's own resolver forgets what it cached about those names.
+  rpc PublishServiceRecords(PublishServiceRecordsRequest) returns (PublishServiceRecordsResult);
+  // Only the cache part, after the app published the records itself.
+  rpc ClearResolverCache(ClearResolverCacheRequest) returns (ClearResolverCacheResult);
+}
+
+message PublishServiceRecordsRequest {
+  // The domains the server answers on; each name goes to the longest match.
+  repeated string zones = 1;
+  repeated string names = 2;
+  // The IPv4 address the names point at.
+  string address = 3;
+  // A Cloudflare token to keep on the host. Empty uses the one it holds.
+  string token = 4;
+  // Remove the records that point at `address` instead of adding them.
+  bool remove = 5;
+}
+
+message PublishServiceRecordsResult {
+  // False: the host holds no token, nothing was touched.
+  bool has_token = 1;
+  repeated ZoneRecordsOutcome zones = 2;
+  // Names already pointing somewhere else, left alone.
+  repeated string elsewhere = 3;
+  // Whether a local resolver's cache was cleared.
+  bool cache_cleared = 4;
+}
+
+message ZoneRecordsOutcome {
+  string zone = 1;
+  // Records created, updated or removed.
+  uint32 changed = 2;
+  uint32 failed = 3;
+  // Why the zone could not be used at all; empty when it could.
+  string error = 4;
+}
+
+message ClearResolverCacheRequest {}
+
+message ClearResolverCacheResult {
+  bool cleared = 1;
 }
 
 message SetDynamicDNSRequest {
@@ -1183,8 +1351,10 @@ service Jobs {
 }
 
 
-// Mailboxes of the docker-mailserver engine — the one service in the catalog
-// with no web admin of its own, which is why the app IS its admin surface.
+// Mailboxes of the mail engine installed on this host. They began with
+// docker-mailserver — the one service in the catalog with no web admin of its
+// own, which is why the app IS its admin surface — and mailcow, Mailu and
+// Stalwart answer the same four verbs through their own interfaces.
 //
 // Four typed verbs, all UNARY, and that is a deliberate difference from
 // ControlService's stream. A power action on a twenty-container stack takes
@@ -1202,8 +1372,8 @@ service Mail {
   rpc SetMailboxPassword(SetMailboxPasswordRequest) returns (MailboxList);
 }
 
-// DKIM records for the mail engine installed on this host (mailcow, Mailu, or
-// docker-mailserver — the catalog's exclusive mail category guarantees at most
+// DKIM records for the mail engine installed on this host (mailcow, Mailu,
+// docker-mailserver, or Stalwart — the catalog's exclusive mail category guarantees at most
 // one is ever present). Read-only and unary, the same reasoning as
 // MetricsHistory: a DKIM key does not change while this call runs, so there is
 // nothing to stream and the call belongs under the channel gate with the other
@@ -1239,6 +1409,9 @@ service Dkim {
 // and the reason there is still no generic exec here.
 service Containers {
   rpc ListContainers(ListContainersRequest) returns (ContainerInventory);
+  // Removes one container that was started by hand, outside every compose
+  // project. The agent looks the name up in its own listing first.
+  rpc RemoveForeignContainer(RemoveForeignContainerRequest) returns (RemoveForeignContainerResult);
   // Rename one group. The owner's name is stored ON THE SERVER so a second
   // paired device sees the same list; the derived name always travels with it
   // so the UI can offer the way back.
@@ -2852,6 +3025,11 @@ message InstallServiceRequest {
   // protocol — every UDP forward this project has comes from one.
   repeated uint32 relay_forwarded_udp_ports = 16;
 
+  // Install the service as a trial next to the one it will replace: no public
+  // ports, no web address, reachable only from this host. Only a mail engine
+  // can be installed this way; it is what a mail migration copies into.
+  bool staging = 17;
+
   // The app's OWN public key, so the uninstall wrapper this call writes can
   // take it back at erase time.
   //
@@ -3514,7 +3692,11 @@ message SetMailboxPasswordRequest {
 
 // ─────────────────────────── DKIM types ───────────────────────────
 
-message GetDkimRecordsRequest {}
+message GetDkimRecordsRequest {
+  // Which mail engine to read; empty means the one currently serving mail.
+  // A migration names the incoming engine to publish its records early.
+  string service_id = 1;
+}
 
 message DkimRecord {
   // "dkim._domainkey.example.com" — already the full DNS record name, exactly
@@ -4054,6 +4236,8 @@ message NotifySettings {
   repeated string quiet_keys = 14;
   // The phones and computers that get this server's pushes.
   repeated NotifyDevice registered = 15;
+  // Hex ChaCha20-Poly1305 key that seals widget summaries for the relay.
+  string widget_key = 16;
 }
 
 // One device that gets this server's pushes.
@@ -4497,4 +4681,225 @@ message PruneUnusedResult {
   uint64 reclaimed_bytes = 3;
   // Items the engine refused, one line each.
   repeated string failures = 4;
+}
+
+message RemoveForeignContainerRequest {
+  string name = 1;
+}
+
+message RemoveForeignContainerResult {
+  string removed = 1;
+}
+
+// ─────────────────────────── Service users ───────────────────────────
+
+// Users of a catalog service, managed through the service's own CLI or API.
+// Every mutation answers with the freshly re-read list; a refusal is a stable
+// code in the list, not a transport error.
+service ServiceUsers {
+  rpc GetUserCapabilities(ServiceUsersRequest) returns (UserCapabilities);
+  rpc ListServiceUsers(ServiceUsersRequest) returns (ServiceUserList);
+  rpc CreateServiceUser(CreateServiceUserRequest) returns (ServiceUserList);
+  rpc DeleteServiceUser(ServiceUserTarget) returns (ServiceUserList);
+  rpc SetServiceUserPassword(SetServiceUserPasswordRequest) returns (ServiceUserList);
+  rpc SetServiceUserRole(SetServiceUserRoleRequest) returns (ServiceUserList);
+  rpc SetServiceUserEnabled(SetServiceUserEnabledRequest) returns (ServiceUserList);
+  rpc SetServiceUserQuota(SetServiceUserQuotaRequest) returns (ServiceUserList);
+  // Stores the admin token or API key a service needs, then answers with the list.
+  rpc SetServiceAdminToken(SetServiceAdminTokenRequest) returns (ServiceUserList);
+}
+
+message ServiceUsersRequest {
+  string service_id = 1;
+}
+
+message ServiceUserTarget {
+  string service_id = 1;
+  string user_id = 2;
+}
+
+message UserCapabilities {
+  // False when the service has no users of its own.
+  bool supported = 1;
+  bool can_create = 2;
+  bool can_delete = 3;
+  bool can_set_password = 4;
+  bool can_set_enabled = 5;
+  bool can_set_quota = 6;
+  // For example ["admin", "user"]; empty when the service has no roles.
+  repeated string roles = 7;
+  bool needs_email = 8;
+  bool user_id_is_email = 9;
+  // Key of a hint for the screen, for example "invite_only".
+  string note = 10;
+}
+
+message ServiceUser {
+  // What the service itself calls the id.
+  string id = 1;
+  string login = 2;
+  string display_name = 3;
+  string email = 4;
+  // One of UserCapabilities.roles.
+  string role = 5;
+  bool enabled = 6;
+  // Zero: no quota or not supported.
+  int64 quota_bytes = 7;
+  // Zero: unknown.
+  int64 used_bytes = 8;
+  // The admin the agent itself uses: it is never removed.
+  bool is_self = 9;
+}
+
+message ServiceUserList {
+  repeated ServiceUser users = 1;
+  // Stable refusal code; empty when the call went through.
+  string refusal = 2;
+}
+
+message CreateServiceUserRequest {
+  string service_id = 1;
+  string login = 2;
+  string display_name = 3;
+  string email = 4;
+  string password = 5;
+  string role = 6;
+  int64 quota_bytes = 7;
+}
+
+message SetServiceUserPasswordRequest {
+  string service_id = 1;
+  string user_id = 2;
+  string password = 3;
+}
+
+message SetServiceUserRoleRequest {
+  string service_id = 1;
+  string user_id = 2;
+  string role = 3;
+}
+
+message SetServiceUserEnabledRequest {
+  string service_id = 1;
+  string user_id = 2;
+  bool enabled = 3;
+}
+
+message SetServiceUserQuotaRequest {
+  string service_id = 1;
+  string user_id = 2;
+  int64 quota_bytes = 3;
+}
+
+message SetServiceAdminTokenRequest {
+  string service_id = 1;
+  string token = 2;
+}
+
+// ─────────────────────────── Mail migration ───────────────────────────
+
+// Moving the mail of one engine to another on this host. The new engine is
+// installed first as a trial (InstallServiceRequest.staging), then the mailboxes
+// are created in it with new passwords, the mail is copied over, and only
+// FINALIZE opens its ports and closes the old engine's. The old engine keeps
+// its data until the owner removes it, so ROLLBACK stays possible.
+service MailMigration {
+  rpc GetMailMigration(GetMailMigrationRequest) returns (MailMigrationState);
+  rpc RunMailMigration(RunMailMigrationRequest) returns (stream MailMigrationEvent);
+  // The passwords of the new mailboxes; the app shows them to the owner.
+  rpc TakeMailMigrationPasswords(TakeMailMigrationPasswordsRequest) returns (MailMigrationPasswords);
+  rpc GetMailEngineAdmin(GetMailEngineAdminRequest) returns (MailEngineAdmin);
+}
+
+enum MailMigrationStep {
+  MAIL_MIGRATION_STEP_UNSPECIFIED = 0;
+  // Create the domains and mailboxes in the trial engine.
+  MAIL_MIGRATION_STEP_START = 1;
+  // Copy the mail (safe to repeat; only what is missing is copied).
+  MAIL_MIGRATION_STEP_COPY = 2;
+  // Copy the last mail, switch the ports and the web address over.
+  MAIL_MIGRATION_STEP_FINALIZE = 3;
+  // Switch back to the old engine.
+  MAIL_MIGRATION_STEP_ROLLBACK = 4;
+  // Drop the migration before it was finalized.
+  MAIL_MIGRATION_STEP_ABANDON = 5;
+}
+
+enum MailMigrationStage {
+  MAIL_MIGRATION_STAGE_UNSPECIFIED = 0;
+  // No migration is recorded.
+  MAIL_MIGRATION_STAGE_IDLE = 1;
+  // Mailboxes exist in the new engine; the mail is not yet verified there.
+  MAIL_MIGRATION_STAGE_STARTED = 2;
+  // Every mailbox was copied and its message counts match.
+  MAIL_MIGRATION_STAGE_COPIED = 3;
+  // The new engine serves mail; the old one is stopped but not removed.
+  MAIL_MIGRATION_STAGE_FINALIZED = 4;
+}
+
+message GetMailMigrationRequest {}
+
+message RunMailMigrationRequest {
+  MailMigrationStep step = 1;
+  // START only: the engines being moved between.
+  string from_service_id = 2;
+  string to_service_id = 3;
+}
+
+message MailMigrationMailbox {
+  string address = 1;
+  // Messages found in the old engine, and messages now in the new one.
+  uint64 source_messages = 2;
+  uint64 copied_messages = 3;
+  // True when the last copy of this mailbox matched without failures.
+  bool verified = 4;
+  // What went wrong, empty when nothing did.
+  string detail = 5;
+}
+
+message MailMigrationState {
+  MailMigrationStage stage = 1;
+  string from_service_id = 2;
+  string to_service_id = 3;
+  repeated MailMigrationMailbox mailboxes = 4;
+  // The owner has been shown the new passwords; FINALIZE needs this.
+  bool passwords_seen = 5;
+  int64 updated_unix = 6;
+  // The old engine still holds its data and can be rolled back to.
+  bool can_roll_back = 7;
+}
+
+message MailMigrationEvent {
+  string job_id = 1;
+  ServiceOperationPhase phase = 2;
+  string stream = 3;
+  string text = 4;
+  // Progress of the mailbox being copied.
+  string mailbox = 5;
+  uint64 done = 6;
+  uint64 total = 7;
+  // Set on the COMPLETED event.
+  MailMigrationState state = 8;
+}
+
+message TakeMailMigrationPasswordsRequest {}
+
+message MailMigrationPassword {
+  string address = 1;
+  string password = 2;
+}
+
+message MailMigrationPasswords {
+  repeated MailMigrationPassword passwords = 1;
+}
+
+message GetMailEngineAdminRequest {
+  string service_id = 1;
+}
+
+// The administrator login of a mail engine's own web admin
+message MailEngineAdmin {
+  string service_id = 1;
+  string username = 2;
+  string password = 3;
 }

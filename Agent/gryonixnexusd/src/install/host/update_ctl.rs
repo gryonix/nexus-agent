@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::install::context::Input;
-use crate::install::mail::{dockermailserver, mailu};
+use crate::install::mail::{dockermailserver, mailu, stalwart};
 use crate::install::{
     adguard, authelia, cloudflared, forgejo, headscale, home_assistant, homepage, immich, jellyfin,
     mosquitto, nextcloud,
@@ -45,7 +45,7 @@ const XRAY_REALITY_IMAGE: &str = "ghcr.io/xtls/xray-core:26.7.11";
 
 use super::CATALOG_ORDER;
 
-const MAIL_ENGINES: &[&str] = &["mailcow", "mailu", "docker-mailserver"];
+const MAIL_ENGINES: &[&str] = &["mailcow", "mailu", "docker-mailserver", "stalwart"];
 
 struct Target {
     id: &'static str,
@@ -93,6 +93,13 @@ fn classify_1(id: &str, input: &Input) -> Option<Entry> {
             directory: input.docker_mailserver_path.clone(),
             backup_target: "docker-mailserver",
             images: vec![dockermailserver::IMAGE.to_string(), dockermailserver::WEBMAIL_IMAGE.to_string()],
+        })),
+        "stalwart" => Some(Entry::Target(Target {
+            id: "stalwart",
+            project: stalwart::COMPOSE_PROJECT.to_string(),
+            directory: input.stalwart_path.clone(),
+            backup_target: "stalwart",
+            images: vec![stalwart::IMAGE.to_string()],
         })),
         "vaultwarden" => Some(Entry::Target(Target {
             id: "vaultwarden",
@@ -371,6 +378,7 @@ fn classify_5(id: &str, input: &Input) -> Option<Entry> {
 pub const UPDATE_CAPABLE_SERVICE_IDS: &[&str] = &[
     "mailu",
     "docker-mailserver",
+    "stalwart",
     "vaultwarden",
     "psono",
     "passbolt",

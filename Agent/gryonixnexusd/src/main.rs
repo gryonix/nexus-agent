@@ -1,7 +1,9 @@
 //! gryonixnexusd — control-plane agent for a single gryonixNexus deployment
 
+mod access;
 mod agent_removal;
 mod agent_update;
+mod compose_drift;
 mod api;
 mod app_modules;
 mod audio_outputs;
@@ -35,10 +37,12 @@ mod jobs;
 mod language;
 mod lockdown;
 mod mailbox;
+mod mail_migration;
 mod native;
 mod security;
 /// Dynamic DNS — the host keeps its own A records current
 mod ddns;
+mod dns_records;
 mod device_keys;
 mod mesh;
 mod metrics;
@@ -66,18 +70,24 @@ mod system_settings;
 mod restore;
 mod serial;
 mod service_names;
+mod app_settings_store;
 mod setup_guard;
+mod shared_ca;
+mod post_quantum;
 mod trusted_sources;
 mod state;
 mod uninstall;
 mod vpn_clients;
 mod vpn_dns;
+mod home_dns;
+mod local_names;
 mod vpn_dns_priority;
 mod vpn_dns_relay;
 mod vpn_state;
 mod update;
 mod widget_feed;
 mod wrapper_stop;
+mod service_users;
 mod util;
 /// The deployment's own service passwords, sealed at rest
 mod vault;
@@ -202,6 +212,9 @@ fn spawn_background_work(store: &Arc<Mutex<state::Store>>) {
     device_keys::spawn();
     panel_broker::spawn();
     vpn_dns::spawn();
+    home_dns::spawn();
+    local_names::spawn();
+    tokio::spawn(access::release_mail_delivery());
     setup_guard::spawn();
     tokio::spawn(async {
         loop {
@@ -224,6 +237,8 @@ fn spawn_background_work(store: &Arc<Mutex<state::Store>>) {
     });
     agent_update::reconcile_on_startup();
     tokio::spawn(install::execute::keep_panel_without_module_right());
+    tokio::spawn(install::execute::keep_doh_bridges_current());
+    tokio::spawn(compose_drift::heal_at_startup());
     tokio::spawn(async {
         loop {
             install::execute::keep_mesh_node_joined().await;

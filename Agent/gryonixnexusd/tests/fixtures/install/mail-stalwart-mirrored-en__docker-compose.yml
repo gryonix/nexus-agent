@@ -1,0 +1,16 @@
+services:
+  stalwart:
+    image: stalwartlabs/stalwart:v1.2.4
+    init: true
+    restart: unless-stopped
+    hostname: mail.example.com
+    ports:
+      - "25:25"
+      - "465:465"
+      - "587:587"
+      - "993:993"
+      - "4190:4190"
+      - "127.0.0.1:8105:8080"
+    volumes:
+      - /opt/stalwart/etc:/etc/stalwart
+      - /opt/stalwart/data:/var/lib/stalwart

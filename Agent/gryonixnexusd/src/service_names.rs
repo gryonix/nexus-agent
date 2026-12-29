@@ -13,7 +13,7 @@ const MAX_ID: usize = 64;
 const MAX_NAME: usize = 60;
 
 /// A catalog id: letters, digits, dash, dot, underscore
-fn plain_id(id: &str) -> bool {
+pub(crate) fn plain_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID
         && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))

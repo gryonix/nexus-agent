@@ -138,6 +138,51 @@ pub fn patch_conf_for_caddy(conf: &str) -> String {
     out
 }
 
+/// Where a trial install answers IMAPS, on this host only
+pub const STAGING_IMAP_PORT: u16 = 8996;
+
+const PUBLIC_PORT_SETTINGS: [(&str, &str); 8] = [
+    ("SMTP_PORT", "25"),
+    ("SMTPS_PORT", "465"),
+    ("SUBMISSION_PORT", "587"),
+    ("IMAP_PORT", "143"),
+    ("IMAPS_PORT", "993"),
+    ("POP_PORT", "110"),
+    ("POPS_PORT", "995"),
+    ("SIEVE_PORT", "4190"),
+];
+
+/// The settings that keep every mail port on this host
+pub fn staging_port_settings() -> Vec<(String, String)> {
+    PUBLIC_PORT_SETTINGS
+        .iter()
+        .map(|(key, public)| {
+            let port = if *key == "IMAPS_PORT" { STAGING_IMAP_PORT } else { 18000 + public.parse::<u16>().unwrap_or(0) };
+            (key.to_string(), format!("127.0.0.1:{port}"))
+        })
+        .collect()
+}
+
+/// The settings of a public install
+pub fn public_port_settings() -> Vec<(String, String)> {
+    PUBLIC_PORT_SETTINGS.iter().map(|(key, port)| (key.to_string(), port.to_string())).collect()
+}
+
+pub fn apply_settings(conf: &str, settings: &[(String, String)]) -> String {
+    let mut out = conf.to_string();
+    for (key, value) in settings {
+        if read_conf_value(&out, key).is_some() {
+            out = replace_conf_line(&out, key, value);
+        } else {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    out
+}
+
 pub fn patch_conf_compose_version(conf: &str) -> String {
     if conf.lines().any(|line| line.starts_with("DOCKER_COMPOSE_VERSION=")) {
         replace_conf_line(conf, "DOCKER_COMPOSE_VERSION", "native")
@@ -160,6 +205,30 @@ pub fn ipv4_network_prefix(conf: &str) -> Option<String> {
 }
 
 pub const DEFAULT_NETWORK_PREFIX: &str = "172.22.1";
+
+pub const BACKUP_SCRIPT: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+root=/opt/backups/mailcow
+run="$root/.run-$$"
+mkdir -p "$run"
+chmod 0777 "$run"
+trap 'rm -rf "$run"' EXIT
+MAILCOW_BACKUP_LOCATION="$run" THREADS=2 ./helper-scripts/backup_and_restore.sh backup all
+for made in "$run"/*/; do
+  name="$(basename "$made")"
+  rm -rf "${root:?}/$name"
+  mv "$made" "$root/"
+  tar -czf "$root/$name.tar.gz" -C "$root" "$name"
+done
+"#;
+
+/// Mailcow's compose network
+pub const NETWORK_NAME: &str = "mailcowdockerized_mailcow-network";
+
+pub fn with_network_prefix(conf: &str, prefix: &str) -> String {
+    apply_settings(conf, &[("IPV4_NETWORK".to_string(), prefix.to_string())])
+}
 
 pub fn api_key_present(conf: &str) -> bool {
     conf.lines().any(|line| line.starts_with("API_KEY="))
@@ -654,5 +723,27 @@ mod fixture_parity {
         input.mailcow_path = "/srv/mailcow".to_string();
         assert_written_files_parity(&input, "custom-en");
         assert_imperative_parity(&input, "custom-en");
+    }
+    #[test]
+    fn the_network_moves_by_its_first_three_octets() {
+        let conf = "FOO=1\nIPV4_NETWORK=172.22.1\nBAR=2\n";
+        assert_eq!(with_network_prefix(conf, "10.254.29"), "FOO=1\nIPV4_NETWORK=10.254.29\nBAR=2\n");
+        assert_eq!(ipv4_network_prefix(&with_network_prefix(conf, "10.254.29")).as_deref(), Some("10.254.29"));
+    }
+
+    #[test]
+    fn a_trial_keeps_every_mail_port_on_loopback_and_a_public_install_binds_none() {
+        let trial = apply_settings("SMTP_PORT=25\nIMAPS_PORT=993\n", &staging_port_settings());
+        assert!(trial.contains("IMAPS_PORT=127.0.0.1:8996\n") && trial.contains("SMTP_PORT=127.0.0.1:18025\n"), "{trial}");
+        let live = apply_settings(&trial, &public_port_settings());
+        assert!(live.contains("IMAPS_PORT=993\n") && live.contains("SMTP_PORT=25\n"), "{live}");
+        assert!(live.contains("SIEVE_PORT=4190\n"), "keys the conf lacked are added: {live}");
+    }
+    #[test]
+    fn the_backup_script_is_valid_shell_that_packs_mailcows_helper_output() {
+        let status = std::process::Command::new("bash").args(["-n", "-c", BACKUP_SCRIPT]).status().unwrap();
+        assert!(status.success());
+        assert!(BACKUP_SCRIPT.contains("helper-scripts/backup_and_restore.sh backup all"));
+        assert!(BACKUP_SCRIPT.contains("tar -czf \"$root/$name.tar.gz\""));
     }
 }

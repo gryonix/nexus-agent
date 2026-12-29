@@ -17,6 +17,21 @@ NOVPN="$GUARD.novpn"
 DENY='Access denied. The admin panels are reachable only over the VPN. Connect to your VPN and try again.'
 DENY_HOME='Access denied. This site is reachable only from the home network.'
 reload_caddy() { systemctl reload caddy 2>/dev/null || systemctl restart caddy || true; }
+# Public IPv4 our names resolve to, plus our IPv6 /64 prefixes
+home_sources() {
+  names="$1"
+  if [ -z "$names" ]; then
+    names=$(grep -oE '^[A-Za-z0-9.-]+\.[A-Za-z]{2,}' /etc/caddy/Caddyfile 2>/dev/null | sort -u | paste -sd' ' - || true)
+  fi
+  {
+    for n in $names; do
+      getent ahostsv4 "$n" 2>/dev/null | awk '{ print $1 }'
+    done | sort -u | grep -vE '^(10\.|127\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)' \
+      | awk '{ print $1 "/32" }' || true
+    ip -6 route show 2>/dev/null \
+      | awk '$1 ~ /^[23][0-9a-f]*:.*\/(4[89]|5[0-9]|6[0-4])$/ && $0 !~ / via / { print $1 }' || true
+  } | sort -u | paste -sd' ' - || true
+}
 write_guard() {
   hosts="$1"
   novpn=""
@@ -44,6 +59,10 @@ write_guard() {
       | awk '{ split($4, a, "/"); ip = a[1]; print ip (index(ip, ":") ? "/128" : "/32") }' \
       | paste -sd' ' -
   )
+  # At home the router hairpins our own names: the source is then
+  # the home WAN address, or a neighbour in our IPv6 /64.
+  homeip=$(home_sources "$hosts")
+  selfip="$selfip${homeip:+ $homeip}"
   # Cloudflare Tunnel visitors come from loopback; its header marks them.
   {
     if [ -n "$hosts" ]; then

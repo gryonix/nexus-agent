@@ -34,7 +34,7 @@ impl Refusal {
 }
 
 /// A name fit to keep pointing at this host
-fn checked_name(raw: &str) -> Result<String, Refusal> {
+pub(crate) fn checked_name(raw: &str) -> Result<String, Refusal> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 253 {
         return Err(Refusal::BadRequest("a hostname needs 1 to 253 characters".to_string()));
@@ -119,7 +119,7 @@ async fn disable() -> Result<(), String> {
     Ok(())
 }
 
-fn write_root_only(path: &Path, contents: &str, mode: u32) -> Result<(), String> {
+pub(crate) fn write_root_only(path: &Path, contents: &str, mode: u32) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(parent) = path.parent() {
@@ -150,7 +150,7 @@ async fn run_systemctl(args: &[&str]) -> Result<(), String> {
     Err(format!("systemctl {}: {why}", args.join(" ")))
 }
 
-fn existing_token() -> Option<String> {
+pub(crate) fn existing_token() -> Option<String> {
     read_conf_value("DDNS_TOKEN").filter(|token| !token.is_empty())
 }
 

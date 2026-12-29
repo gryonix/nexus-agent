@@ -37,6 +37,12 @@ const ENGINES: &[Engine] = &[
         wrapper_default: "/opt/gryonixnexus-mailu-dkim.sh",
         wrapper_env: "GRYONIXNEXUSD_DKIM_WRAPPER_MAILU",
     },
+    Engine {
+        service_id: "stalwart",
+        display_name: "Stalwart",
+        wrapper_default: "/opt/gryonixnexus-stalwart-dkim.sh",
+        wrapper_env: "GRYONIXNEXUSD_DKIM_WRAPPER_STALWART",
+    },
 ];
 
 const MARKER: &str = "GRYONIXNEXUS_DKIM";
@@ -65,7 +71,7 @@ impl Rejection {
             Rejection::NoMailEngine => (
                 StatusCode::NOT_FOUND,
                 "not_found",
-                "no mail engine (Mailcow, Mailu, or Docker Mailserver) is installed on this host".to_string(),
+                "no mail engine (Mailcow, Mailu, Stalwart, or Docker Mailserver) is installed on this host".to_string(),
             ),
             Rejection::NoWrapper(engine) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -92,7 +98,14 @@ impl Rejection {
     }
 }
 
-async fn resolve_engine() -> Result<&'static Engine, Resp> {
+async fn resolve_engine(wanted: &str) -> Result<&'static Engine, Resp> {
+    let serving = crate::mail_migration::serving_engine();
+    let preferred = if wanted.is_empty() { serving.as_deref().unwrap_or("") } else { wanted };
+    if let Some(engine) = ENGINES.iter().find(|engine| engine.service_id == preferred) {
+        if matches!(discover::service_snapshot(engine.service_id).await, Ok(Some(_))) {
+            return Ok(engine);
+        }
+    }
     for engine in ENGINES {
         match discover::service_snapshot(engine.service_id).await {
             Ok(Some(_)) => return Ok(engine),
@@ -176,8 +189,8 @@ where
         .unwrap_or_else(|err| connect_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", &err.to_string()))
 }
 
-pub async fn get_dkim_records(codec: Codec, _req: pb::GetDkimRecordsRequest) -> Resp {
-    let engine = match resolve_engine().await {
+pub async fn get_dkim_records(codec: Codec, req: pb::GetDkimRecordsRequest) -> Resp {
+    let engine = match resolve_engine(&req.service_id).await {
         Ok(engine) => engine,
         Err(refusal) => return refusal,
     };

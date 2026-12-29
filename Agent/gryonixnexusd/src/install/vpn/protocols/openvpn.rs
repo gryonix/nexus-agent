@@ -151,6 +151,7 @@ pub fn gryonix_env(input: &Input) -> String {
 /// A port of the `EOF_OVPN_SERVER` heredoc
 pub fn server_conf(input: &Input) -> String {
     let host = hostname(input);
+    let groups = crate::post_quantum::openvpn_groups(crate::post_quantum::is_on("openvpn"));
     format!(
         "# Managed by gryonixNexus — OpenVPN server (container-internal port 1194).
 server {SUBNET} 255.255.255.0
@@ -162,7 +163,7 @@ ca /etc/openvpn/pki/ca.crt
 cert /etc/openvpn/pki/issued/{host}.crt
 key /etc/openvpn/pki/private/{host}.key
 dh none
-ecdh-curve prime256v1
+tls-groups {groups}
 tls-crypt /etc/openvpn/tc.key
 crl-verify /etc/openvpn/crl.pem
 keepalive 10 60

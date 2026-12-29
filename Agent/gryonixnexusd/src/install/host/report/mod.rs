@@ -16,6 +16,7 @@ const DKIM_MARKER: &str = "GRYONIXNEXUS_DKIM";
 /// The two engine-specific DKIM dumpers
 const DMS_DKIM_WRAPPER: &str = "/opt/gryonixnexus-dms-dkim.sh";
 const MAILU_DKIM_WRAPPER: &str = "/opt/gryonixnexus-mailu-dkim.sh";
+const STALWART_DKIM_WRAPPER: &str = crate::install::mail::stalwart::DKIM_DUMP_SCRIPT_PATH;
 
 const MAILCOW_HTTPS_PORT: u16 = 18443;
 
@@ -206,7 +207,7 @@ fn tunnel_report_line(input: &HostInput, endpoint: &str) -> String {
 
 /// The mail engine on this host, if any
 fn mail_engine(input: &HostInput) -> Option<&str> {
-    ["mailcow", "mailu", "docker-mailserver"]
+    ["mailcow", "mailu", "docker-mailserver", "stalwart"]
         .into_iter()
         .find(|id| input.services.iter().any(|s| s == id))
 }
@@ -347,6 +348,24 @@ fn service_block_2(id: &str, i: &Input, l: Language, facts: &dyn Facts, out: &mu
                 facts,
                 MAILU_DKIM_WRAPPER,
                 &l10n::mailu_dkim_pending_note(l),
+            ));
+            true
+        }
+        "stalwart" => {
+            let path = &i.stalwart_path;
+            let host = format!("mail.{}", i.domain);
+            let admin = facts.read_file(&format!("{path}/.admin")).unwrap_or_default();
+            let mut lines = admin.lines();
+            let login = lines.next().unwrap_or_default();
+            let password = lines.next().unwrap_or_default();
+            out.push_str(&format!("Stalwart:     https://{host}/admin\n"));
+            out.push_str(&format!("  {}: {login}\n", l10n::administrator_label(l)));
+            out.push_str(&format!("  {}: {password}\n", l10n::password_generated_on_server_label(l)));
+            out.push_str(&format!("  {}:\n", l10n::dkim_records_label(l)));
+            out.push_str(&dkim_wrapper_lines(
+                facts,
+                STALWART_DKIM_WRAPPER,
+                &l10n::stalwart_dkim_pending_note(l),
             ));
             true
         }
@@ -890,10 +909,7 @@ fn service_block_11(id: &str, i: &Input, l: Language, facts: &dyn Facts, out: &m
                     "ADGUARD_ADMIN_PASSWORD"
                 )
             ));
-            out.push_str(&format!(
-                "  {}: https://{host}/dns-query\n",
-                l10n::adguard_do_h_note(l)
-            ));
+            out.push_str(&doh_line(facts, "adguard-home", i, &i.adguard_path, host, l));
             out.push_str(&format!("  {}\n", l10n::adguard_plain_dns_note(l)));
             true
         }
@@ -912,6 +928,7 @@ fn service_block_12(id: &str, input: &HostInput, i: &Input, l: Language, facts: 
                 l10n::password_generated_on_server_label(l),
                 env_value(facts, &format!("{}/.env", i.pihole_path), "PIHOLE_ADMIN_PASSWORD")
             ));
+            out.push_str(&doh_line(facts, "pihole", i, &i.pihole_path, host, l));
             out.push_str(&format!(
                 "  {}\n",
                 if i.pihole_serves_network {
@@ -1047,6 +1064,14 @@ fn service_block_14(id: &str, i: &Input, l: Language, facts: &dyn Facts, out: &m
 }
 
 // MARK: - Reading what the shell read
+
+fn doh_line(facts: &dyn Facts, service: &str, i: &Input, dir: &str, host: &str, l: Language) -> String {
+    if !crate::install::doh::wanted(service, i) {
+        return if service == "adguard-home" { format!("  {}: https://{host}/dns-query\n", l10n::adguard_do_h_note(l)) } else { String::new() };
+    }
+    let token = env_value(facts, &format!("{dir}/doh.env"), "DOH_TOKEN");
+    format!("  {}: {}\n", l10n::adguard_do_h_note(l), crate::install::doh::url(host, &token))
+}
 
 fn env_value(facts: &dyn Facts, path: &str, key: &str) -> String {
     let text = facts.read_file(path).unwrap_or_default();

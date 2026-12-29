@@ -759,6 +759,15 @@ pub async fn run_backup(codec: Codec, req: pb::RunBackupRequest) -> Resp {
     stream_response(json, rx)
 }
 
+pub(crate) async fn backup_and_wait(service_id: &str) -> Result<Option<String>, String> {
+    let target = resolve(service_id).map_err(|rejection| match rejection {
+        Rejection::NoWrapper => "this server has no backup wrapper".to_string(),
+        _ => format!("{service_id} cannot be backed up on this server"),
+    })?;
+    let output = run_wrapper(&["backup", target.label], None, RUN_TIMEOUT_SECS).await?;
+    Ok(parse_archive(&output.stdout).map(|archive| archive.path))
+}
+
 // ─────────────────────────── Wrapper plumbing ───────────────────────────
 
 struct WrapperOutput {

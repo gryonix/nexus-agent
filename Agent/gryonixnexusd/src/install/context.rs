@@ -52,6 +52,8 @@ pub struct Input {
     pub vaultwarden_container: String,
     pub vaultwarden_data_path: String,
     pub vaultwarden_allow_signups: bool,
+    /// Post-install app settings by key; see `app_settings`
+    pub app_settings: std::collections::BTreeMap<String, String>,
     pub jellyfin_hostname: String,
     pub jellyfin_path: String,
     pub jellyfin_media_path: String,
@@ -82,6 +84,12 @@ pub struct Input {
     pub uxplay_name: String,
     /// `ServiceSettings.speakerName`; empty keeps the machine's name.
     pub speaker_name: String,
+    /// `ServiceSettings.spotifyOutput`, the ALSA device; empty leaves it alone.
+    pub spotify_output: String,
+    /// `ServiceSettings.spotifyMixer`, the card's volume control; empty is software.
+    pub spotify_mixer: String,
+    /// `ServiceSettings.powerOptions`, the speaker power switches of a player.
+    pub power_options: String,
     /// `ServiceSettings.odioPath`, Swift default `/opt/odio`.
     pub odio_path: String,
     /// `ServiceSettings.odioHostname`; empty means `odio.<domain>`.
@@ -156,6 +164,8 @@ pub struct Input {
     pub xray_reality_sni: String,
     /// One request for a new Reality key, by its token
     pub xray_reality_new_key: String,
+    /// Sets VLESS encryption on or off.
+    pub xray_reality_post_quantum: String,
     pub openvpn_path: String,
     pub openvpn_port: u16,
     pub mailcow_path: String,
@@ -165,6 +175,9 @@ pub struct Input {
     pub mailu_path: String,
     /// `ServiceSettings.mailuSubnet`
     pub mailu_subnet: String,
+    /// Where Stalwart keeps its state
+    pub stalwart_path: String,
+    pub mail_staging: bool,
     /// Whether this deployment wants CrowdSec on the host at all
     pub crowdsec_enabled: bool,
 }
@@ -191,7 +204,7 @@ impl Default for Input {
             tailscale_login_server: String::new(), tailscale_auth_key: String::new(),
             cloudflared_path: "/opt/cloudflared".to_string(), cloudflared_token: String::new(),
             vaultwarden_hostname: String::new(), vaultwarden_container: "vaultwarden".to_string(),
-            vaultwarden_data_path: "/opt/vaultwarden/data".to_string(), vaultwarden_allow_signups: false,
+            vaultwarden_data_path: "/opt/vaultwarden/data".to_string(), vaultwarden_allow_signups: false, app_settings: Default::default(),
             jellyfin_hostname: String::new(), jellyfin_path: "/opt/jellyfin".to_string(),
             jellyfin_media_path: "/srv/media".to_string(),
             home_assistant_path: "/opt/home-assistant".to_string(), home_assistant_hostname: String::new(),
@@ -201,7 +214,7 @@ impl Default for Input {
             zigbee2mqtt_path: "/opt/zigbee2mqtt".to_string(), zigbee2mqtt_hostname: String::new(),
             shairport_path: "/opt/shairport-sync".to_string(), shairport_mode: "airplay2".to_string(),
             shairport_name: "gryonix".to_string(), shairport_output: "default".to_string(), shairport_options: String::new(),
-            uxplay_name: "gryonix TV".to_string(), speaker_name: String::new(), odio_path: "/opt/odio".to_string(), odio_hostname: String::new(),
+            uxplay_name: "gryonix TV".to_string(), speaker_name: String::new(), spotify_output: String::new(), spotify_mixer: String::new(), power_options: String::new(), odio_path: "/opt/odio".to_string(), odio_hostname: String::new(),
             minecraft_java_path: "/opt/minecraft-java".to_string(), minecraft_java_version: String::new(),
             minecraft_java_flavour: "PAPER".to_string(), minecraft_java_memory_mb: 2048, minecraft_java_port: 25565,
             minecraft_java_accepts_eula: false, minecraft_java_whitelist: String::new(),
@@ -235,10 +248,13 @@ impl Default for Input {
             xray_reality_path: "/opt/xray".to_string(), xray_reality_port: 8443,
             xray_reality_sni: "www.apple.com".to_string(),
             xray_reality_new_key: String::new(),
+            xray_reality_post_quantum: String::new(),
             openvpn_path: "/opt/openvpn".to_string(), openvpn_port: 1194,
             mailcow_path: "/opt/mailcow-dockerized".to_string(),
             docker_mailserver_path: "/opt/docker-mailserver".to_string(),
             mailu_path: "/opt/mailu".to_string(), mailu_subnet: "10.254.29.0/24".to_string(),
+            stalwart_path: "/opt/stalwart".to_string(),
+            mail_staging: false,
             crowdsec_enabled: true,
         }
     }

@@ -119,6 +119,14 @@ fn service_sudoers_targets_1(id: &str, input: &Input, backups: &BackupPaths, use
             lines.push("/opt/gryonixnexus-mailu-dkim.sh".to_string());
             lines
         }),
+        "stalwart" => Some({
+            let mut lines = compose_power("stalwart");
+            lines.push(BACKUP_CTL_SCRIPT_PATH.to_string());
+            lines.push(RESTORE_SCRIPT_PATH.to_string());
+            lines.push(compose_logs("stalwart"));
+            lines.push("/opt/gryonixnexus-stalwart-dkim.sh".to_string());
+            lines
+        }),
         "docker-mailserver" => Some({
             let mut lines = compose_power("dockermailserver");
             lines.push(BACKUP_CTL_SCRIPT_PATH.to_string());

@@ -3,6 +3,7 @@
 pub mod dockermailserver;
 pub mod mailcow;
 pub mod mailu;
+pub mod stalwart;
 /// A free range for Mailu's network
 pub mod subnet;
 

@@ -13,6 +13,7 @@ use tokio::sync::mpsc::Sender;
 
 use crate::state::Store;
 use super::adguard;
+use super::doh;
 use super::home_network;
 use super::caddy_check;
 use super::authelia;
@@ -49,15 +50,21 @@ use super::mosquitto;
 use super::zigbee2mqtt;
 use super::compat;
 use super::cec_volume;
+use super::container_names;
+use super::speaker_power;
+use super::packaged_power;
 use super::shairport_sync;
+use super::usb_level;
 use super::packaged;
 use super::uxplay;
 use super::odio;
 use super::jellyfin;
 use super::minecraft;
+pub(crate) mod mail_trial;
 use super::mail::dockermailserver as dms;
 use super::mail::mailcow;
 use super::mail::mailu;
+use super::mail::stalwart;
 use super::nextcloud;
 use super::passbolt;
 use super::photoprism;
@@ -123,6 +130,7 @@ const IMPLEMENTED_SERVICE_IDS: &[&str] = &[
     "crafty-controller",
     "mailcow",
     "mailu",
+    "stalwart",
     "nextcloud",
     "passbolt",
     "photoprism",
@@ -160,7 +168,7 @@ const PSONO_KEYGEN_TIMEOUT_SECS: u64 = 900;
 const PASSBOLT_READY_DEADLINE_SECS: u64 = 300;
 const PASSBOLT_EXEC_TIMEOUT_SECS: u64 = 60;
 
-const CADDYFILE_PATH: &str = "/etc/caddy/Caddyfile";
+pub(crate) const CADDYFILE_PATH: &str = "/etc/caddy/Caddyfile";
 const CADDYFILE_PREVIOUS: &str = "/etc/caddy/Caddyfile.gryonixnexus-previous";
 
 /// Held while the Caddyfile is read, changed and written
@@ -190,6 +198,10 @@ const OPENSSL_TIMEOUT_SECS: u64 = 120;
 const CERT_SYNC_RUN_TIMEOUT_SECS: u64 = 120;
 const DMS_FIREWALL_LABEL: &str = "docker-mailserver";
 const MAILU_FIREWALL_LABEL: &str = "mailu";
+const STALWART_FIREWALL_LABEL: &str = "stalwart";
+/// First start downloads the web UI before answering
+const STALWART_READY_DEADLINE_SECS: u64 = 300;
+const STALWART_HTTP_TIMEOUT_SECS: u64 = 30;
 const MAILCOW_FIREWALL_LABEL: &str = "mailcow";
 
 const MAILU_READY_DEADLINE_SECS: u64 = 300;
@@ -246,6 +258,13 @@ fn compose_file_args(project: &str, dir: &Path) -> Vec<String> {
 pub fn compose_stop_args(project: &str, dir: &Path) -> Vec<String> {
     let mut args = compose_file_args(project, dir);
     args.push("stop".to_string());
+    args
+}
+
+/// `docker compose -p <project> -f <dir>/docker-compose.yml down`
+pub fn compose_down_args(project: &str, dir: &Path) -> Vec<String> {
+    let mut args = compose_file_args(project, dir);
+    args.push("down".to_string());
     args
 }
 
@@ -667,6 +686,10 @@ pub enum Rejection {
     InstallAlreadyRunning(String),
     /// No run by that name on this host
     UnknownJob(String),
+    /// A hand-made container holds a needed name
+    ContainerNameTaken(String),
+    /// Another project's container holds a needed name
+    ContainerNameInProject { container: String, project: String },
 }
 
 const NO_REVERSE_PROXY_TEXT: &str = "this host has no Caddy and the agent cannot install one here — every \
@@ -714,6 +737,26 @@ impl Rejection {
                      take over an install it did not make. To manage it from here: back its \
                      data up, remove it on the machine, and install it again from the app. \
                      Nothing has been changed"
+                ),
+            ),
+            Rejection::ContainerNameTaken(name) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "failed_precondition",
+                format!(
+                    "a container named '{}' already exists on this host and was not made for this service. \
+                     Docker cannot create a second one with the same name. Remove that container, \
+                     then install again",
+                    truncate(name)
+                ),
+            ),
+            Rejection::ContainerNameInProject { container, project } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "failed_precondition",
+                format!(
+                    "the container name '{}' is used by the compose project '{}' on this host. \
+                     Remove that project first, then install again",
+                    truncate(container),
+                    truncate(project)
                 ),
             ),
             Rejection::SiteNameTaken(names) => (
@@ -864,6 +907,10 @@ impl Rejection {
             Rejection::OverlapsAudioHub(service) => ("install.player_in_hub", one(service)),
             Rejection::HubOverlapsPlayer(player) => ("install.hub_has_player", one(player)),
             Rejection::SiteNameTaken(names) => ("install.site_name_taken", names.clone()),
+            Rejection::ContainerNameTaken(name) => ("install.container_name_taken", one(name)),
+            Rejection::ContainerNameInProject { container, project } => {
+                ("install.container_name_in_project", vec![container.clone(), project.clone()])
+            }
             Rejection::Incompatible(_) => ("install.incompatible", Vec::new()),
             Rejection::InstallAlreadyRunning(job) => ("install.already_running", one(job)),
             Rejection::UnknownJob(_) => ("install.unknown_job", Vec::new()),
@@ -945,7 +992,7 @@ fn add_on_without_the_hub(label: &str, installed: &[String]) -> Option<&'static 
     }
 }
 
-async fn free_mailu_subnet(wanted: &str) -> Option<String> {
+async fn free_subnet(own_network: &str, wanted: &str) -> Option<String> {
     let docker = docker_bin();
     let listed = tokio::process::Command::new(&docker).args(["network", "ls", "-q"]).output().await.ok()?;
     let mut args = vec!["network".to_string(), "inspect".to_string(), "-f".to_string()];
@@ -954,6 +1001,7 @@ async fn free_mailu_subnet(wanted: &str) -> Option<String> {
     let networks = tokio::process::Command::new(&docker).args(&args).output().await.ok()?;
     let routes = tokio::process::Command::new("ip").args(["-4", "route", "show"]).output().await.ok()?;
     crate::install::mail::subnet::choose(
+        own_network,
         wanted,
         &String::from_utf8_lossy(&networks.stdout),
         &String::from_utf8_lossy(&routes.stdout),
@@ -1003,6 +1051,7 @@ fn compose_project(label: &str) -> &'static str {
         "immich" => immich::COMPOSE_PROJECT,
         "mailcow" => mailcow::COMPOSE_PROJECT,
         "mailu" => mailu::COMPOSE_PROJECT,
+        "stalwart" => stalwart::COMPOSE_PROJECT,
         "nextcloud" => nextcloud::COMPOSE_PROJECT,
         "jellyfin" => jellyfin::COMPOSE_PROJECT,
         "home-assistant" => home_assistant::COMPOSE_PROJECT,
@@ -1037,8 +1086,8 @@ fn compose_project(label: &str) -> &'static str {
     }
 }
 
-const REQUIRES_PUBLIC_DOMAIN: [&str; 4] =
-    ["mailcow", "mailu", "docker-mailserver", "headscale"];
+const REQUIRES_PUBLIC_DOMAIN: [&str; 5] =
+    ["mailcow", "mailu", "stalwart", "docker-mailserver", "headscale"];
 
 /// The same ceiling `MailInputValidator.maxAdditionalDomains` applies.
 const MAX_ADDITIONAL_DOMAINS: usize = 9;
@@ -1101,10 +1150,17 @@ fn build_input(req: &pb::InstallServiceRequest) -> Result<Input, String> {
         ..Input::default()
     };
     apply_paths(&mut input, req)?;
+    if req.staging {
+        if !matches!(req.service_id.as_str(), "stalwart" | "docker-mailserver" | "mailu" | "mailcow") {
+            return Err("only a mail engine can be installed as a trial beside another mail engine".to_string());
+        }
+        input.mail_staging = true;
+    }
     apply_usb_device(&mut input, req)?;
     apply_shairport(&mut input, req);
     apply_texts(&mut input, req);
     apply_flags(&mut input, req);
+    input.app_settings = super::app_settings::accept(&req.settings);
     apply_numbers(&mut input, req);
     Ok(input)
 }
@@ -1190,6 +1246,7 @@ fn apply_paths(input: &mut Input, req: &pb::InstallServiceRequest) -> Result<(),
         ("mailcow_path", &mut input.mailcow_path),
         ("docker_mailserver_path", &mut input.docker_mailserver_path),
         ("mailu_path", &mut input.mailu_path),
+        ("stalwart_path", &mut input.stalwart_path),
     ];
     for (key, slot) in slots {
         *slot = setting_or(req, key, slot);
@@ -1224,6 +1281,9 @@ fn apply_shairport(input: &mut Input, req: &pb::InstallServiceRequest) {
     input.shairport_options = setting_or(req, "shairport_options", &input.shairport_options);
     input.uxplay_name = setting_or(req, "uxplay_name", &input.uxplay_name);
     input.speaker_name = setting_or(req, "speaker_name", &input.speaker_name);
+    input.spotify_output = setting_or(req, "spotify_output", &input.spotify_output);
+    input.spotify_mixer = setting_or(req, "spotify_mixer", &input.spotify_mixer);
+    input.power_options = setting_or(req, "power_options", &input.power_options);
 }
 
 /// Names, versions and lists: absent means empty, never a default
@@ -1265,6 +1325,7 @@ fn apply_texts(input: &mut Input, req: &pb::InstallServiceRequest) {
         ("passbolt_hostname", &mut input.passbolt_hostname),
         ("vpn_hostname", &mut input.vpn_hostname),
         ("xray_reality_new_key", &mut input.xray_reality_new_key),
+        ("xray_reality_post_quantum", &mut input.xray_reality_post_quantum),
     ];
     for (key, slot) in slots {
         *slot = req.settings.get(key).cloned().unwrap_or_default();
@@ -1404,6 +1465,7 @@ fn compose_text_of(label: &str, input: &Input) -> Option<String> {
         "cloudflared" => Some(cloudflared::compose_contents(input)),
         "tailscale-node" => Some(tailscale::compose_contents(input)),
         "headscale" => Some(headscale::compose_contents(input)),
+        "docker-mailserver" if input.mail_staging => Some(dms::staging_compose_contents(input)),
         "docker-mailserver" => Some(dms::compose_contents(input)),
         "forgejo" => Some(forgejo::compose_contents(input)),
         "gitlab" => Some(gitlab::compose_contents(input)),
@@ -1417,7 +1479,10 @@ fn compose_text_of(label: &str, input: &Input) -> Option<String> {
         "minecraft-java" => Some(minecraft::java_compose_contents(input)),
         "minecraft-bedrock" => Some(minecraft::bedrock_compose_contents(input)),
         "crafty-controller" => Some(crafty::compose_contents(input)),
+        "mailu" if input.mail_staging => Some(mailu::staging_compose_contents(input)),
         "mailu" => Some(mailu::compose_contents(input)),
+        "stalwart" if input.mail_staging => Some(stalwart::staging_compose_contents(input, false)),
+        "stalwart" => Some(stalwart::compose_contents(input, false)),
         "nextcloud" => Some(nextcloud::compose_contents(input)),
         "passbolt" => Some(passbolt::compose_contents(input)),
         "photoprism" => Some(photoprism::compose_contents(input)),
@@ -1430,11 +1495,18 @@ fn compose_text_of(label: &str, input: &Input) -> Option<String> {
     }
 }
 
+/// The mail ports an engine's own install opens
+pub(crate) fn mail_engine_ports(label: &str) -> Vec<firewall::Port> {
+    published_public_ports(label, &Input::default(), &[])
+}
+
 fn published_public_ports(label: &str, input: &Input, protocols: &[panel::Protocol]) -> Vec<firewall::Port> {
     match label {
         "vpn" => protocols.iter().flat_map(|protocol| protocol.firewall_ports(input)).collect(),
+        "docker-mailserver" | "mailu" | "stalwart" | "mailcow" if input.mail_staging => Vec::new(),
         "docker-mailserver" => mail_firewall_ports(&dms::firewall_ports()),
         "mailu" => mail_firewall_ports(&mailu::firewall_ports()),
+        "stalwart" => mail_firewall_ports(&stalwart::firewall_ports()),
         "mailcow" => mail_firewall_ports(&mailcow::firewall_ports()),
         "forgejo" => forgejo::ssh_port(input).map(|port| vec![firewall::Port::tcp(port)]).unwrap_or_default(),
         "gitlab" => gitlab::ssh_port(input).map(|port| vec![firewall::Port::tcp(port)]).unwrap_or_default(),
@@ -1589,7 +1661,7 @@ async fn prepare_install(
         input.installed_services.push(req.service_id.clone());
     }
     if label == "mailu" {
-        if let Some(subnet) = free_mailu_subnet(&input.mailu_subnet).await {
+        if let Some(subnet) = free_subnet("mailu_default", &input.mailu_subnet).await {
             input.mailu_subnet = subnet;
         }
     }
@@ -1622,11 +1694,23 @@ async fn refuse_conflicts(
         return Err(Rejection::PortsInUse(conflicts));
     }
 
-    let taken = site_name_conflicts(label, input);
+    let taken = if input.mail_staging { Vec::new() } else { site_name_conflicts(label, input) };
     if !taken.is_empty() {
         return Err(Rejection::SiteNameTaken(taken));
     }
-    Ok(())
+    refuse_taken_container_names(label, input, existing_projects).await
+}
+
+/// Container names that a foreign container already holds
+async fn refuse_taken_container_names(label: &str, input: &Input, existing_projects: &[String]) -> Result<(), Rejection> {
+    let Some(compose) = compose_text_of(label, input) else { return Ok(()) };
+    match container_names::check(&compose, existing_projects).await.into_iter().next() {
+        Some(container_names::Holder::Manual(name)) => Err(Rejection::ContainerNameTaken(name)),
+        Some(container_names::Holder::Project { container, project }) => {
+            Err(Rejection::ContainerNameInProject { container, project })
+        }
+        None => Ok(()),
+    }
 }
 
 pub async fn run_watch_install(codec: Codec, req: pb::WatchInstallRequest,
@@ -1885,6 +1969,7 @@ async fn dispatch_install_1(
         "docker-mailserver" => Some(install_docker_mailserver_steps(input, sink).await),
         "mailcow" => Some(install_mailcow_steps(input, sink).await),
         "mailu" => Some(install_mailu_steps(input, sink).await),
+        "stalwart" => Some(install_stalwart_steps(input, sink).await),
         "forgejo" => Some(install_forgejo_steps(input, sink).await),
         "gitlab" => Some(install_gitlab_steps(input, sink).await),
         "immich" => Some(install_immich_steps(input, sink).await),
@@ -1896,7 +1981,7 @@ async fn dispatch_install_1(
         "shairport-sync" => Some(install_shairport_sync_steps(input, sink).await),
         "uxplay" => Some(install_uxplay_steps(input, sink).await),
         "odio" => Some(install_odio_steps(input, sink).await),
-        id if packaged::find(id).is_some() => Some(install_packaged_steps(id, &input.speaker_name, sink).await),
+        id if packaged::find(id).is_some() => Some(install_packaged_steps(id, input, sink).await),
         "ollama" => Some(install_ollama_steps(input, sink).await),
         "open-webui" => Some({
             let services = host_service_ids(label, protocols).await;
@@ -2019,6 +2104,8 @@ async fn install(
     }
 
     drop_stale_sites(label, &sink).await;
+    super::runtime_apply::after_install(label, &input, &store, &sink).await;
+    crate::app_settings_store::remember(label, &input.app_settings);
     let status = read_status(&service_id, &store).await;
     crate::vpn_dns::wake();
     let _ = sink.completed(status).await;
@@ -2088,6 +2175,7 @@ fn install_request_of(req: &pb::ProvisionHostRequest) -> pb::InstallServiceReque
         relay_forwarded_udp_ports: req.relay_forwarded_udp_ports.clone(),
         home_wg_address: req.home_wg_address.clone(),
         dashboard_public_key: req.dashboard_public_key.clone(),
+        staging: false,
     }
 }
 
@@ -3157,6 +3245,7 @@ async fn mint_mesh_join_key() -> Result<String, String> {
 async fn enable_plain_http_doh(dir: &Path, conf_yaml_path: &Path, sink: &EventSink) {
     if let Ok(yaml) = std::fs::read_to_string(conf_yaml_path) {
         let (patched, spelling) = patch_doh_insecure(&yaml);
+        let patched = adguard::with_trusted_docker_proxy(&patched).unwrap_or(patched);
         match spelling {
             Some(_) if patched != yaml => {
                 if let Err(err) = std::fs::write(conf_yaml_path, patched) {
@@ -3174,6 +3263,30 @@ async fn enable_plain_http_doh(dir: &Path, conf_yaml_path: &Path, sink: &EventSi
         }
         let _ = run_docker_streaming(&compose_restart_args(adguard::COMPOSE_PROJECT, dir), sink).await;
     }
+}
+
+/// Starts or removes the DNS-over-HTTPS bridge of a DNS filter
+async fn apply_doh(service: &str, input: &Input, dir: &Path, sink: &EventSink) -> Result<(), String> {
+    let bridge = doh::bridge_dir(dir);
+    let project = doh::project(service);
+    if !doh::bridge_wanted(service, input) && bridge.join("docker-compose.yml").exists() {
+        let _ = sink.step("stopping the DNS-over-HTTPS bridge").await;
+        run_docker_streaming(&compose_down_args(&project, &bridge), sink).await?;
+        let _ = std::fs::remove_dir_all(&bridge);
+    }
+    if !doh::wanted(service, input) {
+        return Ok(());
+    }
+    doh::token_or_create(dir).map_err(|err| format!("could not write the DNS-over-HTTPS secret: {err}"))?;
+    if !doh::bridge_wanted(service, input) {
+        return Ok(());
+    }
+    create_dir_0755(&bridge).map_err(|err| format!("could not create {}: {err}", bridge.display()))?;
+    write_managed_text(&bridge.join("docker-compose.yml"), doh::compose_contents(service))
+        .map_err(|err| format!("could not write the DNS-over-HTTPS compose file: {err}"))?;
+    let _ = sink.step("starting DNS-over-HTTPS").await;
+    run_docker_streaming(&compose_pull_args(&project, &bridge), sink).await?;
+    compose_up(&project, &bridge, sink).await
 }
 
 async fn install_adguard_steps(input: &Input, sink: &EventSink) -> Result<(), String> {
@@ -3219,6 +3332,7 @@ async fn install_adguard_steps(input: &Input, sink: &EventSink) -> Result<(), St
     }
 
     enable_plain_http_doh(&dir, &conf_yaml_path, sink).await;
+    apply_doh(adguard::SERVICE_ID, input, &dir, sink).await?;
 
     // 8. Caddy site.
     write_caddy_site(&adguard::caddy_site_names(input), &adguard::caddy_site(input))?;
@@ -3265,6 +3379,7 @@ async fn install_pihole_steps(input: &Input, sink: &EventSink) -> Result<(), Str
     }
 
     open_service_firewall_ports(PIHOLE_FIREWALL_LABEL, &pihole::firewall_ports(input), sink).await;
+    apply_doh(pihole::SERVICE_ID, input, &dir, sink).await?;
 
     // 7. Caddy site.
     write_caddy_site(&pihole::caddy_site_names(input), &pihole::caddy_site(input))?;
@@ -3661,7 +3776,9 @@ async fn install_mosquitto_steps(input: &Input, sink: &EventSink) -> Result<(), 
         Err(err) => return Err(format!("could not write {}/.env: {err}", dir.display())),
     }
     let conf = config.join("mosquitto.conf");
-    write_managed_text(&conf, mosquitto::BROKER_CONFIGURATION)
+    let broker_conf = super::config_apply_a::mosquitto_conf(input);
+    let conf_changed = std::fs::read_to_string(&conf).is_ok_and(|old| old.trim_end() != broker_conf);
+    write_managed_text(&conf, &broker_conf)
         .map_err(|err| format!("could not write {}: {err}", conf.display()))?;
 
     let compose_path = dir.join("docker-compose.yml");
@@ -3673,6 +3790,9 @@ async fn install_mosquitto_steps(input: &Input, sink: &EventSink) -> Result<(), 
     create_mosquitto_accounts(&config, &broker_password(&dir)?, sink).await?;
     let _ = sink.step("starting Mosquitto").await;
     compose_up(mosquitto::COMPOSE_PROJECT, &dir, sink).await?;
+    if conf_changed {
+        super::config_apply_a::restart(mosquitto::CONTAINER, sink).await;
+    }
 
     Ok(())
 }
@@ -3911,14 +4031,25 @@ async fn install_shairport_sync_steps(input: &Input, sink: &EventSink) -> Result
 
     open_service_firewall_ports(shairport_sync::SERVICE_ID, &shairport_sync::firewall_ports(input), sink).await;
     packages::run_outside_sandbox(&cec_volume::setup_script(input), "setting up the speaker's HDMI volume", sink).await?;
+    packages::run_outside_sandbox(&speaker_power::setup_script(input), "setting up the speaker's power control", sink).await?;
+    let level_script = usb_level::setup_script(shairport_sync::SERVICE_ID, &shairport_sync::output_device(input), &shairport_sync::mixer_control(input));
+    packages::run_outside_sandbox(&level_script, "keeping the USB speaker at full level", sink).await?;
 
     Ok(())
 }
 
 /// A port of `PackagedAudioService.setupSteps`
-async fn install_packaged_steps(id: &str, speaker_name: &str, sink: &EventSink) -> Result<(), String> {
+async fn install_packaged_steps(id: &str, input: &Input, sink: &EventSink) -> Result<(), String> {
     let Some(spec) = packaged::find(id) else { return Err(format!("unknown service {id}")) };
-    packages::run_outside_sandbox(&packaged::named_setup_script(spec, speaker_name), &format!("installing {}", spec.display), sink).await?;
+    let output = packaged::SpeakerOutput { device: &input.spotify_output, mixer: &input.spotify_mixer, power: &input.power_options };
+    packages::run_outside_sandbox(&packaged::named_setup_script(spec, &input.speaker_name, &output), &format!("installing {}", spec.display), sink).await?;
+    if id == "raspotify" {
+        let level_script = usb_level::setup_script(id, &shairport_sync::device_name(&input.spotify_output), &input.spotify_mixer);
+        packages::run_outside_sandbox(&level_script, "keeping the USB speaker at full level", sink).await?;
+    }
+    if let Some(script) = packaged_power::sync_script(id, input) {
+        packages::run_outside_sandbox(&script, "setting up the speaker's power control", sink).await?;
+    }
     open_service_firewall_ports(spec.id, spec.ports, sink).await;
     Ok(())
 }
@@ -3943,10 +4074,15 @@ async fn install_odio_steps(input: &Input, sink: &EventSink) -> Result<(), Strin
     create_dir_0755(&dir).map_err(|err| format!("could not create {}: {err}", dir.display()))?;
     let airplay_taken = input.installed_services.iter().any(|id| id == "shairport-sync")
         || Path::new(&input.shairport_path).join("docker-compose.yml").exists();
-    let _ = sink.step("running the pinned odio installer — this takes several minutes").await;
-    odio::run_installer(&odio::installer_script(airplay_taken), sink).await?;
+    if Path::new(odio::CONTROL_PATH).exists() {
+        let _ = sink.step("the audio hub is already installed; applying its settings").await;
+    } else {
+        let _ = sink.step("running the pinned odio installer — this takes several minutes").await;
+        odio::run_installer(&odio::installer_script(airplay_taken), sink).await?;
+    }
     let _ = sink.step("binding odio to this machine and setting its password").await;
     packages::run_outside_sandbox(&odio::finish_script(input), "finishing the audio hub", sink).await?;
+    packages::run_outside_sandbox(&odio::power_script(input), "setting up the speaker's power control", sink).await?;
     write_caddy_site(&odio::caddy_site_names(input), &odio::caddy_site(input))?;
     reload_caddy(sink).await?;
     Ok(())
@@ -3969,7 +4105,9 @@ async fn install_searxng_steps(input: &Input, sink: &EventSink) -> Result<(), St
 
     let settings_path = PathBuf::from(searxng::settings_path(input));
     let _ = sink.step("writing the search settings").await;
-    write_managed_text(&settings_path, searxng::settings_file())
+    let settings_before = std::fs::read_to_string(&settings_path).ok();
+    let settings_text = super::config_apply_c::searxng_settings(searxng::settings_file(), input);
+    write_managed_text(&settings_path, settings_text.clone())
         .map_err(|err| format!("could not write {}: {err}", settings_path.display()))?;
     set_mode(&settings_path, 0o644)
         .map_err(|err| format!("could not chmod {}: {err}", settings_path.display()))?;
@@ -3989,6 +4127,7 @@ async fn install_searxng_steps(input: &Input, sink: &EventSink) -> Result<(), St
     let _ = sink.step("starting SearXNG").await;
     ensure_ai_network(sink).await;
     compose_up(searxng::COMPOSE_PROJECT, &dir, sink).await?;
+    super::config_apply_c::restart_if_changed(searxng::CONTAINER, "SearXNG", settings_before.as_deref(), &settings_text, sink).await;
 
     Ok(())
 }
@@ -4161,6 +4300,8 @@ async fn install_n8n_steps(input: &Input, sink: &EventSink) -> Result<(), String
         Err(err) => return Err(format!("could not write .env: {err}")),
     }
 
+    super::smtp::store_password(&dir.join(".env"), input, n8n::SERVICE_ID)?;
+
     let _ = sink.step("pulling the n8n images").await;
     run_docker_streaming(&compose_pull_args(n8n::COMPOSE_PROJECT, &dir), sink).await?;
     let _ = sink.step("starting n8n").await;
@@ -4191,7 +4332,9 @@ async fn install_litellm_steps(
         .map_err(|err| format!("could not create the provider keys file: {err:#}"))?;
 
     let config_path = dir.join("config.yaml");
-    std::fs::write(&config_path, litellm::config_yaml(services))
+    let config_before = std::fs::read_to_string(&config_path).ok();
+    let config_text = super::config_apply_c::litellm_config(litellm::config_yaml(services), input);
+    std::fs::write(&config_path, &config_text)
         .map_err(|err| format!("could not write {}: {err}", config_path.display()))?;
 
     let compose_path = dir.join("docker-compose.yml");
@@ -4207,6 +4350,7 @@ async fn install_litellm_steps(
     let _ = sink.step("starting LiteLLM").await;
     ensure_ai_network(sink).await;
     compose_up(litellm::COMPOSE_PROJECT, &dir, sink).await?;
+    super::config_apply_c::restart_if_changed(litellm::CONTAINER, "LiteLLM", config_before.as_deref(), &config_text, sink).await;
     for app in litellm::KEYED_APPS.iter().filter(|app| services.iter().any(|id| id == *app)) {
         ensure_app_key(app, sink).await?;
     }
@@ -4456,7 +4600,7 @@ async fn install_gitlab_steps(input: &Input, sink: &EventSink) -> Result<(), Str
     let _ = sink.step("starting GitLab — the first boot takes several minutes").await;
     compose_up(gitlab::COMPOSE_PROJECT, &dir, sink).await?;
 
-    configure_gitlab(&dir, sink).await;
+    configure_gitlab(&dir, app_settings_open_gitlab(input), sink).await;
 
     let ssh_ports: Vec<firewall::Port> =
         gitlab::ssh_port(input).map(|port| vec![firewall::Port::tcp(port)]).unwrap_or_default();
@@ -4468,9 +4612,15 @@ async fn install_gitlab_steps(input: &Input, sink: &EventSink) -> Result<(), Str
     Ok(())
 }
 
-async fn configure_gitlab(dir: &Path, sink: &EventSink) {
+fn app_settings_open_gitlab(input: &Input) -> bool {
+    super::app_settings::is_on(input, "gitlab_open_registration")
+}
+
+async fn configure_gitlab(dir: &Path, open: bool, sink: &EventSink) {
     let marker = dir.join(GITLAB_SIGNUP_MARKER);
-    if marker.exists() {
+    if open {
+        let _ = std::fs::remove_file(&marker);
+    } else if marker.exists() {
         return;
     }
 
@@ -4493,19 +4643,20 @@ async fn configure_gitlab(dir: &Path, sink: &EventSink) {
     if !ready {
         let _ = sink
             .warn(format!(
-                "GitLab: public sign-up is still OPEN — it was not closed because GitLab was still starting; close it in the Admin Area now ({})",
+                "GitLab: public sign-up was not set to {} because GitLab was still starting; set it in the Admin Area ({})",
+                if open { "open" } else { "closed" },
                 why(&probe.1)
             ))
             .await;
         return;
     }
 
-    let (ok, output) = gitlab_exec(
-        &["gitlab-rails", "runner", "ApplicationSetting.last.update!(signup_enabled: false)"],
-        GITLAB_RUNNER_TIMEOUT_SECS,
-    )
-    .await;
-    if ok {
+    let args = super::runtime_apply::gitlab_signup_args(open);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (ok, output) = gitlab_exec(&args, GITLAB_RUNNER_TIMEOUT_SECS).await;
+    if ok && open {
+        let _ = sink.step("opened public sign-up").await;
+    } else if ok {
         if let Err(err) = std::fs::write(&marker, "") {
             let _ = sink.step(format!("closed sign-up, but could not record it ({err})")).await;
         } else {
@@ -4513,7 +4664,11 @@ async fn configure_gitlab(dir: &Path, sink: &EventSink) {
         }
     } else {
         let _ = sink
-            .warn(format!("GitLab: public sign-up is still OPEN — it could not be closed; close it in the Admin Area now ({})", why(&output)))
+            .warn(if open {
+                format!("GitLab: sign-up could not be opened; open it in the Admin Area ({})", why(&output))
+            } else {
+                format!("GitLab: public sign-up is still OPEN — it could not be closed; close it in the Admin Area now ({})", why(&output))
+            })
             .await;
     }
 }
@@ -4648,6 +4803,9 @@ pub fn occ_settings(input: &Input) -> Vec<(String, String)> {
         .enumerate()
         .map(|(index, name)| (format!("trusted_domains {}", index + 1), name.clone()))
         .collect();
+    for alias in local_trusted(input) {
+        settings.push((format!("trusted_domains {}", settings.len() + 1), alias));
+    }
     if input.local_only {
         settings.push((format!("trusted_domains {}", settings.len() + 1), "*".to_string()));
     } else {
@@ -4655,6 +4813,80 @@ pub fn occ_settings(input: &Input) -> Vec<(String, String)> {
     }
     settings.push(("overwrite.cli.url".to_string(), format!("https://{host}")));
     settings
+}
+
+/// Each served name's .local alias, for the trusted list
+fn local_trusted(input: &Input) -> Vec<String> {
+    let served = nextcloud::served_hostnames(input);
+    let mut found: Vec<String> = served
+        .iter()
+        .filter_map(|host| super::local_alias::alias_for(host).filter(|alias| super::local_alias::alias_on(host, None).as_ref() != Some(alias)))
+        .collect();
+    found.retain(|alias| !served.contains(alias));
+    found.dedup();
+    found
+}
+
+/// The trusted names missing, with the slots they take
+pub fn missing_trusted(wanted: &[String], current_json: &str) -> Vec<(String, String)> {
+    let current: serde_json::Value = serde_json::from_str(current_json.trim()).unwrap_or(serde_json::Value::Null);
+    let (listed, next): (Vec<String>, usize) = match &current {
+        serde_json::Value::Array(items) => {
+            (items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(), items.len())
+        }
+        serde_json::Value::Object(map) => (
+            map.values().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            map.keys().filter_map(|k| k.parse::<usize>().ok()).max().map_or(0, |top| top + 1),
+        ),
+        _ => (Vec::new(), 0),
+    };
+    if listed.iter().any(|name| name == "*") {
+        return Vec::new();
+    }
+    wanted
+        .iter()
+        .filter(|name| !listed.contains(name))
+        .enumerate()
+        .map(|(offset, name)| ((next + offset).to_string(), name.clone()))
+        .collect()
+}
+
+/// Lets Nextcloud answer on its home .local names
+pub async fn trust_local_names_in_nextcloud(caddyfile: &str) {
+    let wanted: Vec<String> = super::local_alias::sites_by_service(caddyfile)
+        .into_iter()
+        .filter(|(owner, _)| owner == nextcloud::SERVICE_ID)
+        .flat_map(|(_, names)| names)
+        .filter(|name| name.to_ascii_lowercase().ends_with(".local"))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let container = match run_docker_capture(
+        &compose_ps_id_args(nextcloud::COMPOSE_PROJECT, nextcloud::APP_SERVICE),
+        Duration::from_secs(OCC_CALL_TIMEOUT_SECS),
+    )
+    .await
+    {
+        Ok((true, out)) => out.lines().next().unwrap_or_default().trim().to_string(),
+        _ => return,
+    };
+    if container.is_empty() {
+        return;
+    }
+    let (ok, current) = occ(&container, &["config:system:get", "trusted_domains", "--output=json"]).await;
+    if !ok {
+        return;
+    }
+    for (slot, name) in missing_trusted(&wanted, &current) {
+        let value = format!("--value={name}");
+        let (ok, output) = occ(&container, &["config:system:set", "trusted_domains", &slot, &value]).await;
+        if ok {
+            tracing::info!(name, "Nextcloud now trusts the home name");
+        } else {
+            tracing::warn!(name, why = %why(&output), "Nextcloud did not take the home name");
+        }
+    }
 }
 
 pub const OCC_UPKEEP: &[&[&str]] = &[
@@ -4704,6 +4936,8 @@ async fn install_forgejo_steps(input: &Input, sink: &EventSink) -> Result<(), St
         }
         Err(err) => return Err(format!("could not write .env: {err}")),
     }
+
+    super::smtp::store_password(&dir.join(".env"), input, forgejo::SERVICE_ID)?;
 
     let _ = sink.step("pulling the Forgejo images").await;
     run_docker_streaming(&compose_pull_args(forgejo::COMPOSE_PROJECT, &dir), sink).await?;
@@ -4979,6 +5213,8 @@ async fn install_vaultwarden_steps(input: &Input, sink: &EventSink) -> Result<()
         }
         Err(err) => return Err(format!("could not write .env: {err}")),
     }
+
+    super::smtp::store_password(&dir.join(".env"), input, vaultwarden::SERVICE_ID)?;
 
     let config_path = data_path.join("config.json");
     let needs_restart = match sync_vaultwarden_config(&config_path, input) {
@@ -5290,7 +5526,8 @@ async fn install_docker_mailserver_steps(input: &Input, sink: &EventSink) -> Res
     create_dir_with_mode(&certs, 0o700).map_err(|err| format!("could not create {}: {err}", certs.display()))?;
 
     let compose_path = dir.join("docker-compose.yml");
-    write_managed_text(&compose_path, dms::compose_contents(input))
+    let compose = if input.mail_staging { dms::staging_compose_contents(input) } else { dms::compose_contents(input) };
+    write_managed_text(&compose_path, compose)
         .map_err(|err| format!("could not write {}: {err}", compose_path.display()))?;
 
     match write_env_if_absent(&dir, &dms::env_template(input)) {
@@ -5311,16 +5548,26 @@ async fn install_docker_mailserver_steps(input: &Input, sink: &EventSink) -> Res
     let _ = sink.step("starting Docker Mailserver").await;
     compose_up(dms::COMPOSE_PROJECT, &dir, sink).await?;
 
-    open_mail_firewall_ports(DMS_FIREWALL_LABEL, &dms::firewall_ports(), sink).await?;
-
-    install_cert_sync(input, sink).await?;
+    if !input.mail_staging {
+        open_mail_firewall_ports(DMS_FIREWALL_LABEL, &dms::firewall_ports(), sink).await?;
+        install_cert_sync(input, sink).await?;
+    }
     write_dms_management_scripts(input, sink)?;
     configure_dms(input, sink).await;
+    if input.mail_staging {
+        return finish_mail_trial("docker-mailserver", input, sink).await;
+    }
 
     write_caddy_site(&dms::caddy_site_names(input), &dms::caddy_site(input))?;
     reload_caddy(sink).await?;
 
     Ok(())
+}
+
+/// Saves the plan that finishing a trial install follows
+async fn finish_mail_trial(label: &str, input: &Input, sink: &EventSink) -> Result<(), String> {
+    let plan = mail_trial::plan_for(label, input).ok_or_else(|| format!("{label} cannot be installed as a trial"))?;
+    mail_trial::finish_trial(&plan, sink).await
 }
 
 fn mail_firewall_ports(ports: &[super::mail::FirewallPort]) -> Vec<firewall::Port> {
@@ -5374,7 +5621,8 @@ async fn install_mailu_steps(input: &Input, sink: &EventSink) -> Result<(), Stri
     }
 
     let compose_path = dir.join("docker-compose.yml");
-    write_managed_text(&compose_path, mailu::compose_contents(input))
+    let compose = if input.mail_staging { mailu::staging_compose_contents(input) } else { mailu::compose_contents(input) };
+    write_managed_text(&compose_path, compose)
         .map_err(|err| format!("could not write {}: {err}", compose_path.display()))?;
 
     match write_env_if_absent(&dir, &mailu::env_template(input)) {
@@ -5387,23 +5635,259 @@ async fn install_mailu_steps(input: &Input, sink: &EventSink) -> Result<(), Stri
         Err(err) => return Err(format!("could not write .env: {err}")),
     }
 
+    if input.mail_staging {
+        write_placeholder_cert_to(
+            &PathBuf::from(mailu::cert_pem_path(input)),
+            &PathBuf::from(mailu::key_pem_path(input)),
+            mailu::placeholder_cert_args(input),
+            sink,
+        )
+        .await;
+    }
+
     let _ = sink.step("pulling the Mailu images").await;
     run_docker_streaming(&compose_pull_args(mailu::COMPOSE_PROJECT, &dir), sink).await?;
     let _ = sink.step("starting Mailu").await;
     compose_up(mailu::COMPOSE_PROJECT, &dir, sink).await?;
 
-    open_mail_firewall_ports(MAILU_FIREWALL_LABEL, &mailu::firewall_ports(), sink).await?;
-
-    install_cert_sync_unit(&mailu_cert_sync_files(input), mailu::CERT_SYNC_SCRIPT_PATH, mailu::CERT_SYNC_UNIT, sink)
-        .await?;
+    if !input.mail_staging {
+        open_mail_firewall_ports(MAILU_FIREWALL_LABEL, &mailu::firewall_ports(), sink).await?;
+        install_cert_sync_unit(&mailu_cert_sync_files(input), mailu::CERT_SYNC_SCRIPT_PATH, mailu::CERT_SYNC_UNIT, sink)
+            .await?;
+    }
     write_managed_files(&mailu_management_files(input))?;
 
     configure_mailu(input, sink).await;
+    if input.mail_staging {
+        return finish_mail_trial("mailu", input, sink).await;
+    }
 
     write_caddy_site(&mailu::caddy_site_names(input), &mailu::caddy_site(input))?;
     reload_caddy(sink).await?;
 
     Ok(())
+}
+
+// ─────────────────────────── Stalwart ───────────────────────────
+
+/// One JMAP call; login and body travel on curl's stdin
+async fn stalwart_jmap(user: &str, password: &str, body: &str) -> Result<String, String> {
+    let args: Vec<String> = ["-sS", "--max-time", &STALWART_HTTP_TIMEOUT_SECS.to_string(), "-w", "\nHTTPSTATUS:%{http_code}", "-K", "-"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect();
+    let output = tokio::time::timeout(
+        Duration::from_secs(STALWART_HTTP_TIMEOUT_SECS + 5),
+        curl_with_stdin(&args, &stalwart::curl_config(user, password, body)),
+    )
+    .await
+    .map_err(|_| "curl timed out".to_string())?
+    .map_err(|err| format!("could not run curl: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("curl exited {}: {}", output.status.code().unwrap_or(-1), bounded(&String::from_utf8_lossy(&output.stderr), 300)));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let marker = "\nHTTPSTATUS:";
+    let at = text.rfind(marker).ok_or("curl did not report a status code")?;
+    let code: u16 = text[at + marker.len()..].trim().parse().unwrap_or(0);
+    if code != 200 {
+        return Err(format!("Stalwart answered HTTP {code}: {}", bounded(&text[..at], 300)));
+    }
+    Ok(text[..at].to_string())
+}
+
+/// Polls the health endpoint until it answers 200
+async fn stalwart_wait_ready(sink: &EventSink, what: &str) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(STALWART_READY_DEADLINE_SECS);
+    let args: Vec<String> = ["-s", "-o", "/dev/null", "--max-time", "5", "-w", "%{http_code}", stalwart::READY_URL]
+        .iter()
+        .map(|part| part.to_string())
+        .collect();
+    let mut attempt = 0u32;
+    loop {
+        let code = match curl_with_stdin(&args, "").await {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            Err(err) => format!("curl: {err}"),
+        };
+        if code == "200" {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("Stalwart never answered {what} (last answer: {code})"));
+        }
+        attempt += 1;
+        if attempt % READY_HEARTBEAT_EVERY == 0 {
+            let _ = sink.step(format!("Stalwart: waiting for the server to answer ({code})")).await;
+        }
+        tokio::time::sleep(Duration::from_secs(READY_POLL_INTERVAL_SECS)).await;
+    }
+}
+
+async fn install_stalwart_steps(input: &Input, sink: &EventSink) -> Result<(), String> {
+    let dir = PathBuf::from(&input.stalwart_path);
+
+    let _ = sink.step("creating service directories").await;
+    create_dir_with_mode(&dir, 0o755).map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+    for path in stalwart::owned_directories(input) {
+        create_dir_owned_by_user(&PathBuf::from(&path), 0o700, stalwart::DATA_OWNER, stalwart::DATA_OWNER)
+            .map_err(|err| format!("could not create {path}: {err}"))?;
+    }
+    for path in stalwart::private_directories(input) {
+        create_dir_with_mode(&PathBuf::from(&path), 0o700).map_err(|err| format!("could not create {path}: {err}"))?;
+    }
+
+    let compose_path = dir.join("docker-compose.yml");
+    let admin_path = PathBuf::from(stalwart::admin_file_path(input));
+    let env_path = PathBuf::from(stalwart::bootstrap_env_path(input));
+    // No saved administrator login means a first install
+    let first_run = !is_nonempty_file(&admin_path);
+
+    if first_run {
+        let password = random_hex(16)?;
+        crate::util::write_file_atomic(&env_path, stalwart::bootstrap_env_contents(&password).as_bytes(), 0o600)
+            .map_err(|err| format!("could not write {}: {err}", env_path.display()))?;
+    }
+    write_managed_text(&compose_path, stalwart_compose(input, first_run))
+        .map_err(|err| format!("could not write {}: {err}", compose_path.display()))?;
+
+    let _ = sink.step("pulling the Stalwart image").await;
+    run_docker_streaming(&compose_pull_args(stalwart::COMPOSE_PROJECT, &dir), sink).await?;
+    let _ = sink.step("starting Stalwart").await;
+    compose_up(stalwart::COMPOSE_PROJECT, &dir, sink).await?;
+    stalwart_wait_ready(sink, "after the first start").await?;
+
+    if first_run {
+        configure_stalwart(input, &dir, &admin_path, &env_path, sink).await?;
+    }
+
+    if input.mail_staging {
+        return finish_mail_staging(input, &dir, sink).await;
+    }
+    open_mail_firewall_ports(STALWART_FIREWALL_LABEL, &stalwart::firewall_ports(), sink).await?;
+
+    install_cert_sync_unit(&stalwart_cert_sync_files(input), stalwart::CERT_SYNC_SCRIPT_PATH, stalwart::CERT_SYNC_UNIT, sink)
+        .await?;
+    write_managed_files(&stalwart_management_files(input))?;
+
+    write_caddy_site(&stalwart::caddy_site_names(input), &stalwart::caddy_site(input))?;
+    if let Err(why) = write_stalwart_autoconfig_site(&stalwart::mail_domains(input), &stalwart::hostname(input)).await {
+        let _ = sink.step(&format!("mail apps will not configure themselves: {why}")).await;
+    }
+    reload_caddy(sink).await?;
+    stalwart_trust_site_names(&dir, &stalwart::hostname(input), sink).await;
+
+    Ok(())
+}
+
+/// Lets Stalwart's sign-in open on every site name
+async fn stalwart_trust_site_names(dir: &Path, default_host: &str, sink: &EventSink) {
+    let Some(block) = caddy_blocks_of("stalwart").into_iter().next() else { return };
+    let Some(body) = stalwart::trusted_names_request(&caddy::header_names(&block), default_host) else { return };
+    let login = std::fs::read_to_string(dir.join(stalwart::ADMIN_FILE)).unwrap_or_default();
+    let mut lines = login.lines();
+    let (Some(user), Some(password)) = (lines.next(), lines.next()) else { return };
+    let _ = sink.step("letting Stalwart's sign-in open on every web address").await;
+    if let Err(why) = stalwart_jmap(user, password, &body).await {
+        let _ = sink.step(&format!("Stalwart keeps its default sign-in addresses: {why}")).await;
+        return;
+    }
+    // Host names are read at start
+    if run_docker_streaming(&compose_restart_args(stalwart::COMPOSE_PROJECT, dir), sink).await.is_ok() {
+        let _ = stalwart_wait_ready(sink, "after the sign-in addresses").await;
+    }
+}
+
+/// Answers the setup wizard, then drops the recovery admin
+async fn configure_stalwart(input: &Input, dir: &Path, admin_path: &Path, env_path: &Path, sink: &EventSink) -> Result<(), String> {
+    let recovery = std::fs::read_to_string(env_path)
+        .ok()
+        .and_then(|text| text.trim().strip_prefix("STALWART_RECOVERY_ADMIN=admin:").map(str::to_string))
+        .ok_or("the recovery login file is missing, so Stalwart's setup cannot be answered")?;
+
+    let _ = sink.step("answering Stalwart's setup").await;
+    let answer = stalwart_jmap("admin", &recovery, &stalwart::bootstrap_request(input)).await.map_err(|err| {
+        format!(
+            "Stalwart's setup did not go through ({err}). If its setup already ran on an earlier attempt, its login was \
+             not saved: remove {} and install again",
+            dir.display()
+        )
+    })?;
+    let (user, password) = stalwart::parse_bootstrap_response(&answer)?;
+    crate::util::write_file_atomic(admin_path, stalwart::admin_file_contents(&user, &password).as_bytes(), 0o600)
+        .map_err(|err| format!("could not save Stalwart's administrator login to {}: {err}", admin_path.display()))?;
+    let _ = sink.step("saved Stalwart's administrator login").await;
+
+    // Recreating the container drops the recovery admin
+    std::fs::remove_file(env_path).map_err(|err| format!("could not remove {}: {err}", env_path.display()))?;
+    write_managed_text(&dir.join("docker-compose.yml"), stalwart_compose(input, false))
+        .map_err(|err| format!("could not rewrite the compose file: {err}"))?;
+    compose_up(stalwart::COMPOSE_PROJECT, dir, sink).await?;
+    stalwart_wait_ready(sink, "after the setup").await?;
+
+    let _ = sink.step("opening the submission port and adding the extra domains").await;
+    stalwart_jmap(&user, &password, &stalwart::submission_listener_request()).await?;
+    if let Some(body) = stalwart::additional_domains_request(input) {
+        stalwart_jmap(&user, &password, &body).await?;
+    }
+    // New listeners only take effect on a start
+    run_docker_streaming(&compose_restart_args(stalwart::COMPOSE_PROJECT, dir), sink).await?;
+    stalwart_wait_ready(sink, "after the restart").await
+}
+
+fn stalwart_compose(input: &Input, with_bootstrap_admin: bool) -> String {
+    if input.mail_staging {
+        stalwart::staging_compose_contents(input, with_bootstrap_admin)
+    } else {
+        stalwart::compose_contents(input, with_bootstrap_admin)
+    }
+}
+
+async fn finish_mail_staging(input: &Input, dir: &Path, sink: &EventSink) -> Result<(), String> {
+    write_managed_files(&stalwart_management_files(input))?;
+    let mut plan = stalwart::staging_plan(input);
+    plan.files = stalwart_cert_sync_files(input)
+        .into_iter()
+        .map(|file| stalwart::PlanFile {
+            path: file.path.to_string_lossy().into_owned(),
+            contents: file.contents,
+            mode: file.mode,
+        })
+        .collect();
+    let plan = serde_json::to_string_pretty(&plan)
+        .map_err(|err| format!("could not describe the trial install: {err}"))?;
+    crate::util::write_file_atomic(&dir.join(stalwart::STAGING_FILE), plan.as_bytes(), 0o600)
+        .map_err(|err| format!("could not save the trial install's plan: {err}"))?;
+    let _ = sink.step("Stalwart runs as a trial: no public ports and no web address until the migration is finished").await;
+    Ok(())
+}
+
+fn stalwart_cert_sync_files(input: &Input) -> Vec<ManagedFile> {
+    let unit_dir = Path::new("/etc/systemd/system");
+    vec![
+        ManagedFile {
+            path: PathBuf::from(stalwart::CERT_SYNC_SCRIPT_PATH),
+            contents: stalwart::cert_sync_script(input),
+            mode: Some(0o700),
+        },
+        ManagedFile {
+            path: unit_dir.join(format!("{}.service", stalwart::CERT_SYNC_UNIT)),
+            contents: stalwart::cert_sync_service_unit(),
+            mode: None,
+        },
+        ManagedFile {
+            path: unit_dir.join(format!("{}.timer", stalwart::CERT_SYNC_UNIT)),
+            contents: stalwart::cert_sync_timer_unit(),
+            mode: None,
+        },
+    ]
+}
+
+fn stalwart_management_files(input: &Input) -> Vec<ManagedFile> {
+    vec![ManagedFile {
+        path: PathBuf::from(stalwart::DKIM_DUMP_SCRIPT_PATH),
+        contents: stalwart::dkim_dump_script(input),
+        mode: Some(0o700),
+    }]
 }
 
 fn mailu_admin_exec_args(dir: &Path, argv: &[&str]) -> Vec<String> {
@@ -5489,6 +5973,15 @@ async fn clone_beside_kept_data(dir: &Path, sink: &EventSink) -> Result<(), Stri
     git_streaming(&["-C", &dir.to_string_lossy(), "checkout", "HEAD", "--", "."], sink).await
 }
 
+fn write_mailcow_backup_script(dir: &Path) -> Result<(), String> {
+    let script = dir.join("bot-backup.sh");
+    if script.exists() {
+        return Ok(());
+    }
+    std::fs::write(&script, mailcow::BACKUP_SCRIPT).map_err(|err| format!("could not write {}: {err}", script.display()))?;
+    set_mode(&script, 0o755).map_err(|err| format!("could not set the mode of {}: {err}", script.display()))
+}
+
 async fn install_mailcow_steps(input: &Input, sink: &EventSink) -> Result<(), String> {
     let dir = PathBuf::from(&input.mailcow_path);
     let conf_path = PathBuf::from(mailcow::mailcow_conf_path(input));
@@ -5531,26 +6024,54 @@ async fn install_mailcow_steps(input: &Input, sink: &EventSink) -> Result<(), St
         }
     }
 
+    {
+        let conf = std::fs::read_to_string(&conf_path)
+            .map_err(|err| format!("could not read {}: {err}", conf_path.display()))?;
+        let prefix = mailcow::ipv4_network_prefix(&conf).unwrap_or_else(|| mailcow::DEFAULT_NETWORK_PREFIX.to_string());
+        let wanted = format!("{prefix}.0/24");
+        if let Some(chosen) = free_subnet(mailcow::NETWORK_NAME, &wanted).await.filter(|chosen| *chosen != wanted) {
+            if let Some(moved) = chosen.strip_suffix(".0/24") {
+                let _ = sink.step(format!("{wanted} is taken by another project; mailcow's network moves to {chosen}")).await;
+                std::fs::write(&conf_path, mailcow::with_network_prefix(&conf, moved))
+                    .map_err(|err| format!("could not write {}: {err}", conf_path.display()))?;
+            }
+        }
+    }
+
     chmod_recursive_a_plus_rx(&dir).map_err(|err| format!("could not fix up permissions under {}: {err}", dir.display()))?;
     set_mode(&conf_path, 0o600).map_err(|err| format!("could not set the mode of {}: {err}", conf_path.display()))?;
+
+    if input.mail_staging {
+        let conf = std::fs::read_to_string(&conf_path).map_err(|err| format!("could not read {}: {err}", conf_path.display()))?;
+        let patched = mailcow::apply_settings(&conf, &mailcow::staging_port_settings());
+        if patched != conf {
+            std::fs::write(&conf_path, patched).map_err(|err| format!("could not write {}: {err}", conf_path.display()))?;
+        }
+    }
 
     let _ = sink.step("pulling the Mailcow images").await;
     run_mailcow_compose_retrying(&dir, &["compose".to_string(), "pull".to_string(), "-q".to_string()], 4, sink).await?;
     let _ = sink.step("starting Mailcow").await;
     run_mailcow_compose_retrying(&dir, &["compose".to_string(), "up".to_string(), "-d".to_string()], 2, sink).await?;
 
-    open_mail_firewall_ports(MAILCOW_FIREWALL_LABEL, &mailcow::firewall_ports(), sink).await?;
+    if !input.mail_staging {
+        open_mail_firewall_ports(MAILCOW_FIREWALL_LABEL, &mailcow::firewall_ports(), sink).await?;
 
-    install_cert_sync_unit(
-        &mailcow_cert_sync_files(input),
-        mailcow::CERT_SYNC_SCRIPT_PATH,
-        mailcow::CERT_SYNC_UNIT,
-        sink,
-    )
-    .await?;
+        install_cert_sync_unit(
+            &mailcow_cert_sync_files(input),
+            mailcow::CERT_SYNC_SCRIPT_PATH,
+            mailcow::CERT_SYNC_UNIT,
+            sink,
+        )
+        .await?;
+    }
     write_managed_files(&mailcow_management_files(input))?;
+    write_mailcow_backup_script(&dir)?;
 
     provision_mailcow(input, &dir, sink).await;
+    if input.mail_staging {
+        return finish_mail_trial("mailcow", input, sink).await;
+    }
 
     write_caddy_site(&mailcow::caddy_site_names(input), &mailcow::caddy_site(input))?;
     write_autoconfig_site(&mailcow::mail_domains(input)).await?;
@@ -5874,7 +6395,7 @@ async fn curl_with_stdin(args: &[String], input: &str) -> io::Result<std::proces
     child.wait_with_output().await
 }
 
-fn openssl_bin() -> PathBuf {
+pub(crate) fn openssl_bin() -> PathBuf {
     PathBuf::from(std::env::var("GRYONIXNEXUSD_INSTALL_OPENSSL_BIN").unwrap_or_else(|_| "openssl".to_string()))
 }
 
@@ -5886,12 +6407,15 @@ fn is_nonempty_file(path: &Path) -> bool {
 async fn write_placeholder_cert(input: &Input, sink: &EventSink) {
     let cert = PathBuf::from(dms::cert_pem_path(input));
     let key = PathBuf::from(dms::key_pem_path(input));
-    if is_nonempty_file(&cert) && is_nonempty_file(&key) {
+    write_placeholder_cert_to(&cert, &key, dms::placeholder_cert_args(input), sink).await;
+}
+
+async fn write_placeholder_cert_to(cert: &Path, key: &Path, args: Vec<String>, sink: &EventSink) {
+    if is_nonempty_file(cert) && is_nonempty_file(key) {
         return;
     }
 
     let _ = sink.step("writing a self-signed placeholder certificate so the engine can start").await;
-    let args = dms::placeholder_cert_args(input);
     let outcome = tokio::time::timeout(
         Duration::from_secs(OPENSSL_TIMEOUT_SECS),
         tokio::process::Command::new(openssl_bin())
@@ -5915,10 +6439,10 @@ async fn write_placeholder_cert(input: &Input, sink: &EventSink) {
             .await;
         return;
     }
-    if let Err(err) = set_mode(&cert, 0o644) {
+    if let Err(err) = set_mode(cert, 0o644) {
         let _ = sink.step(format!("could not set the mode of {}: {err}", cert.display())).await;
     }
-    if let Err(err) = set_mode(&key, 0o600) {
+    if let Err(err) = set_mode(key, 0o600) {
         let _ = sink.step(format!("could not set the mode of {}: {err}", key.display())).await;
     }
 }
@@ -6260,11 +6784,19 @@ pub fn sync_vaultwarden_config(config_path: &Path, input: &Input) -> Result<bool
         None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => true,
         Some(stored) => stored.as_str() == Some(desired_domain.as_str()),
     };
-    if signups_match && domain_match {
+    let invitations = super::app_settings::is_on(input, "vaultwarden_invitations_allowed");
+    let invitations_match = match object.get("invitations_allowed") {
+        Some(serde_json::Value::Bool(stored)) => *stored == invitations,
+        _ => true,
+    };
+    if signups_match && domain_match && invitations_match {
         return Ok(false);
     }
 
     object.insert("signups_allowed".to_string(), serde_json::Value::Bool(input.vaultwarden_allow_signups));
+    if !invitations_match {
+        object.insert("invitations_allowed".to_string(), serde_json::Value::Bool(invitations));
+    }
     if object.contains_key("domain") {
         object.insert("domain".to_string(), serde_json::Value::String(desired_domain));
     }
@@ -6721,6 +7253,9 @@ async fn reload_caddy(sink: &EventSink) -> Result<(), String> {
     if let Err(why) = home_network::write_files(CADDYFILE_PATH, tunnel) {
         let _ = sink.step(&format!("home network access not updated: {why}")).await;
     }
+    if let Err(why) = crate::post_quantum::write_files(CADDYFILE_PATH) {
+        let _ = sink.step(&format!("quantum-safe HTTPS not updated: {why}")).await;
+    }
     check_caddyfile(sink).await?;
     if run_quiet(&systemctl_bin(), &["reload", "caddy"]).await.is_err() {
         if run_quiet(&systemctl_bin(), &["is-active", "--quiet", "caddy"]).await.is_ok() {
@@ -6801,6 +7336,7 @@ pub async fn apply_caddyfile_edit(edit: impl Fn(&str) -> Result<String, String>)
         let existing = std::fs::read_to_string(CADDYFILE_PATH)
             .map_err(|err| format!("could not read {CADDYFILE_PATH}: {err}"))?;
         let rewritten = edit(&existing)?;
+        let rewritten = quantum_ready(&rewritten);
         std::fs::write(CADDYFILE_PREVIOUS, &existing)
             .map_err(|err| format!("could not keep a copy of {CADDYFILE_PATH}: {err}"))?;
         write_replacing(Path::new(CADDYFILE_PATH), &rewritten)
@@ -6816,6 +7352,18 @@ pub async fn apply_caddyfile_edit(edit: impl Fn(&str) -> Result<String, String>)
     }
     let _ = std::fs::remove_file(CADDYFILE_PREVIOUS);
     Ok(())
+}
+
+/// The text with quantum-safe imports, once their snippet exists
+fn quantum_ready(text: &str) -> String {
+    let snippet = std::path::Path::new(crate::post_quantum::SNIPPET_PATH);
+    if !snippet.exists() {
+        let wanted = crate::post_quantum::snippet(crate::post_quantum::is_on("https"));
+        if std::fs::write(snippet, wanted).is_err() {
+            return text.to_string();
+        }
+    }
+    crate::post_quantum::with_imports(text)
 }
 
 /// The Caddyfile as it stands, empty when missing
@@ -6843,6 +7391,19 @@ async fn write_autoconfig_site(domains: &[String]) -> Result<Option<(String, Str
         }
         std::fs::write(CADDYFILE_PATH, &updated).map_err(|err| format!("could not write {CADDYFILE_PATH}: {err}"))?;
         Ok(Some((existing, updated)))
+    })
+}
+
+/// Points the autoconfig names of the mail domains at Stalwart
+async fn write_stalwart_autoconfig_site(domains: &[String], mail_host: &str) -> Result<(), String> {
+    let names = names_on_mail_host(mail_host, stalwart::autoconfig_site_names(domains)).await;
+    with_caddyfile_lock(|| {
+        let existing = std::fs::read_to_string(CADDYFILE_PATH).unwrap_or_default();
+        let updated = caddy::with_autoconfig_site(&existing, stalwart::autoconfig_site(&names).as_deref());
+        if updated.trim() != existing.trim() {
+            std::fs::write(CADDYFILE_PATH, &updated).map_err(|err| format!("could not write {CADDYFILE_PATH}: {err}"))?;
+        }
+        Ok(())
     })
 }
 
@@ -6889,7 +7450,8 @@ pub async fn reconcile_home_network() -> Result<(), String> {
         return Ok(());
     }
     let tunnel = home_network::tunnel_running().await;
-    if with_caddyfile_lock(|| home_network::write_files(CADDYFILE_PATH, tunnel))? {
+    let quantum = with_caddyfile_lock(|| crate::post_quantum::write_files(CADDYFILE_PATH))?;
+    if with_caddyfile_lock(|| home_network::write_files(CADDYFILE_PATH, tunnel))? || quantum {
         run_quiet(&systemctl_bin(), &["reload", "caddy"])
             .await
             .map_err(|()| "Caddy did not take the home network sites".to_string())?;
@@ -6914,6 +7476,72 @@ pub async fn forget_service_sites(service_id: &str) -> Result<(), String> {
             .map_err(|()| "Caddy did not take the removal".to_string())?;
     }
     reconcile_home_network().await
+}
+
+/// The trial Stalwart's saved plan, if this host has one
+pub(crate) fn read_stalwart_plan(directory: &Path) -> Option<stalwart::StagingPlan> {
+    let text = std::fs::read_to_string(directory.join(stalwart::STAGING_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// The Caddyfile blocks one service owns, as written now
+pub(crate) fn caddy_blocks_of(owner: &str) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(CADDYFILE_PATH) else { return Vec::new() };
+    caddy::top_level_blocks(&text)
+        .into_iter()
+        .filter(|block| caddy::owner_of(block).is_some_and(|found| caddy::same_owner(&found, owner)))
+        .map(str::to_string)
+        .collect()
+}
+
+pub(crate) async fn restore_caddy_blocks(blocks: &[String]) -> Result<(), String> {
+    for block in blocks {
+        let names = caddy::header_names(block);
+        write_caddy_site(&names, block)?;
+    }
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    reload_caddy(&EventSink::detached()).await
+}
+
+pub(crate) async fn stalwart_go_live(plan: &stalwart::StagingPlan) -> Result<(), String> {
+    let sink = EventSink::detached();
+    let dir = PathBuf::from(&plan.directory);
+    write_managed_text(&dir.join("docker-compose.yml"), plan.final_compose.clone())
+        .map_err(|err| format!("could not write the compose file: {err}"))?;
+    compose_up(stalwart::COMPOSE_PROJECT, &dir, &sink).await?;
+    stalwart_wait_ready(&sink, "after going live").await?;
+    open_mail_firewall_ports(STALWART_FIREWALL_LABEL, &stalwart::firewall_ports(), &sink).await?;
+    let files: Vec<ManagedFile> = plan
+        .files
+        .iter()
+        .map(|file| ManagedFile { path: PathBuf::from(&file.path), contents: file.contents.clone(), mode: file.mode })
+        .collect();
+    install_cert_sync_unit(&files, stalwart::CERT_SYNC_SCRIPT_PATH, stalwart::CERT_SYNC_UNIT, &sink).await?;
+    write_caddy_site(&plan.caddy_names, &plan.caddy_site)?;
+    if let Some(mail_host) = plan.caddy_names.first() {
+        if let Err(why) = write_stalwart_autoconfig_site(&plan.domains, mail_host).await {
+            let _ = sink.step(&format!("mail apps will not configure themselves: {why}")).await;
+        }
+    }
+    reload_caddy(&sink).await?;
+    if let Some(default_host) = plan.caddy_names.first() {
+        stalwart_trust_site_names(&dir, default_host, &sink).await;
+    }
+    Ok(())
+}
+
+pub(crate) async fn stalwart_back_to_trial(plan: &stalwart::StagingPlan) -> Result<(), String> {
+    let sink = EventSink::detached();
+    let dir = PathBuf::from(&plan.directory);
+    firewall::apply_service_ports(STALWART_FIREWALL_LABEL, &[]).await?;
+    let _ = run_quiet(&systemctl_bin(), &["disable", "--now", &format!("{}.timer", stalwart::CERT_SYNC_UNIT)]).await;
+    forget_service_sites("stalwart").await?;
+    write_managed_text(&dir.join("docker-compose.yml"), plan.staging_compose.clone())
+        .map_err(|err| format!("could not write the compose file: {err}"))?;
+    compose_up(stalwart::COMPOSE_PROJECT, &dir, &sink).await?;
+    stalwart_wait_ready(&sink, "after going back to the trial").await
 }
 
 /// The doors this host has now, for GetState
@@ -6943,11 +7571,11 @@ pub(super) async fn run_quiet_public(bin: &str, args: &[&str]) -> Result<(), ()>
     run_quiet(bin, args).await
 }
 
-fn systemctl_bin() -> String {
+pub(crate) fn systemctl_bin() -> String {
     std::env::var("GRYONIXNEXUSD_INSTALL_SYSTEMCTL_BIN").unwrap_or_else(|_| "systemctl".to_string())
 }
 
-async fn run_quiet(bin: &str, args: &[&str]) -> Result<(), ()> {
+pub(crate) async fn run_quiet(bin: &str, args: &[&str]) -> Result<(), ()> {
     match tokio::process::Command::new(bin).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().await {
         Ok(status) if status.success() => Ok(()),
         _ => Err(()),
@@ -7045,6 +7673,69 @@ async fn load_wireguard_module() {
     let dir = Path::new(MODULES_LOAD_DIR);
     if dir.is_dir() {
         let _ = std::fs::write(dir.join("gryonixnexus-wireguard.conf"), "wireguard\n");
+    }
+}
+
+/// Brings DNS-over-HTTPS bridges to their current compose file
+pub async fn keep_doh_bridges_current() {
+    let defaults = Input::default();
+    keep_adguard_doh_direct(Path::new(&defaults.adguard_path)).await;
+    for (service, dir) in [(super::pihole::SERVICE_ID, defaults.pihole_path)] {
+        let bridge = doh::bridge_dir(Path::new(&dir));
+        let path = bridge.join("docker-compose.yml");
+        let Ok(current) = std::fs::read_to_string(&path) else { continue };
+        let wanted = doh::compose_contents(service);
+        if current != wanted {
+            if let Err(err) = write_managed_text(&path, &wanted) {
+                tracing::warn!(%err, service, "could not update the DNS-over-HTTPS bridge");
+                continue;
+            }
+        }
+        match run_docker_captured(&compose_up_args(&doh::project(service), &bridge), Duration::from_secs(180)).await {
+            Ok(run) if run.success => tracing::info!(service, "the DNS-over-HTTPS bridge is current"),
+            Ok(run) => tracing::warn!(why = %run.why(), service, "the DNS-over-HTTPS bridge did not restart"),
+            Err(why) => tracing::warn!(%why, service, "the DNS-over-HTTPS bridge did not restart"),
+        }
+    }
+}
+
+/// Moves AdGuard's DoH off the bridge, onto AdGuard itself
+async fn keep_adguard_doh_direct(dir: &Path) {
+    let conf = dir.join("conf/AdGuardHome.yaml");
+    let Ok(yaml) = std::fs::read_to_string(&conf) else { return };
+    if let Some(patched) = adguard::with_trusted_docker_proxy(&yaml) {
+        match std::fs::write(&conf, patched) {
+            Ok(()) => {
+                let _ = run_docker_captured(&compose_restart_args(adguard::COMPOSE_PROJECT, dir), Duration::from_secs(120)).await;
+                tracing::info!("AdGuard Home now sees DoH clients' own addresses");
+            }
+            Err(err) => tracing::warn!(%err, "could not trust the proxy in AdGuard Home"),
+        }
+    }
+    retarget_adguard_caddy_site().await;
+    let still_bridged = std::fs::read_to_string(CADDYFILE_PATH).ok().and_then(|text| doh::retarget_adguard(&text)).is_some();
+    let bridge = doh::bridge_dir(dir);
+    if !still_bridged && bridge.join("docker-compose.yml").exists() {
+        let _ = run_docker_captured(&compose_down_args(&doh::project(adguard::SERVICE_ID), &bridge), Duration::from_secs(120)).await;
+        let _ = std::fs::remove_dir_all(&bridge);
+        tracing::info!("removed AdGuard Home's DNS-over-HTTPS bridge");
+    }
+}
+
+/// Points AdGuard's DoH at AdGuard, undoing on failure
+async fn retarget_adguard_caddy_site() {
+    let Ok(before) = std::fs::read_to_string(CADDYFILE_PATH) else { return };
+    let Some(after) = doh::retarget_adguard(&before) else { return };
+    if let Err(err) = write_replacing(Path::new(CADDYFILE_PATH), &after) {
+        tracing::warn!(%err, "could not point DoH at AdGuard Home");
+        return;
+    }
+    if caddy_force_reload().await {
+        tracing::info!("DoH now goes straight to AdGuard Home");
+    } else {
+        let _ = write_replacing(Path::new(CADDYFILE_PATH), &before);
+        let _ = caddy_force_reload().await;
+        tracing::warn!("Caddy refused the direct DoH route, kept the bridge");
     }
 }
 
@@ -7415,6 +8106,7 @@ async fn install_xray_steps(input: &Input, sink: &EventSink) -> Result<(), Strin
             .map_err(|err| format!("could not write {}: {err}", config_path.display()))?;
         let _ = sink.step("generated the XRay keys and client link").await;
     }
+    site_changed |= apply_post_quantum(input, &dir, &config_path, &link_path, sink).await?;
     let dns_allowed = allow_vpn_dns_through_xray(&config_path)?;
     for path in [&config_path, &link_path] {
         set_mode(path, 0o600).map_err(|err| format!("could not set the mode of {}: {err}", path.display()))?;
@@ -7459,6 +8151,67 @@ async fn rotate_reality_key(
     std::fs::write(&marker, token).map_err(|err| format!("could not write {}: {err}", marker.display()))?;
     let _ = sink.step("gave XRay a new Reality key; devices need their configuration again").await;
     Ok(true)
+}
+/// Turns VLESS encryption on or off, keeping keys.
+async fn apply_post_quantum(
+    input: &Input,
+    dir: &Path,
+    config_path: &Path,
+    link_path: &Path,
+    sink: &EventSink,
+) -> Result<bool, String> {
+    let wanted = match input.xray_reality_post_quantum.trim() {
+        "true" => true,
+        "false" => false,
+        _ => return Ok(false),
+    };
+    let config = std::fs::read_to_string(config_path)
+        .map_err(|err| format!("could not read {}: {err}", config_path.display()))?;
+    let current = xray::config_decryption(&config).ok_or("the XRay config has no VLESS inbound")?;
+    if (current != "none") == wanted {
+        return Ok(false);
+    }
+    let (decryption, encryption) = if wanted {
+        let pair = vless_encryption_pair(dir).await?;
+        (pair.decryption, pair.encryption)
+    } else {
+        ("none".to_string(), "none".to_string())
+    };
+    let changed = xray::config_with_decryption(&config, &decryption)
+        .ok_or("the XRay config could not take the VLESS encryption")?;
+    let link = std::fs::read_to_string(link_path)
+        .map_err(|err| format!("could not read {}: {err}", link_path.display()))?;
+    write_secret(link_path, &xray::link_with_encryption(&link, &encryption), 0o600)
+        .map_err(|err| format!("could not write {}: {err}", link_path.display()))?;
+    write_secret(config_path, &changed, 0o600)
+        .map_err(|err| format!("could not write {}: {err}", config_path.display()))?;
+    let _ = sink
+        .step(if wanted {
+            "turned on quantum-safe VLESS encryption; devices need their configuration again"
+        } else {
+            "turned off VLESS encryption; devices need their configuration again"
+        })
+        .await;
+    Ok(true)
+}
+
+/// The saved VLESS encryption pair, made once with `xray vlessenc`
+async fn vless_encryption_pair(dir: &Path) -> Result<xray::VlessEncryption, String> {
+    let saved = dir.join(".vlessenc");
+    if let Ok(text) = std::fs::read_to_string(&saved) {
+        let mut lines = text.lines();
+        if let (Some(decryption), Some(encryption)) = (lines.next(), lines.next()) {
+            if !decryption.is_empty() && !encryption.is_empty() {
+                return Ok(xray::VlessEncryption { decryption: decryption.into(), encryption: encryption.into() });
+            }
+        }
+    }
+    let output = docker_run_capture_trimmed(&docker_run_once_args(xray::IMAGE, &["vlessenc"]), "xray vlessenc").await?;
+    let pair = xray::parse_vlessenc(&output)
+        .ok_or_else(|| format!("xray vlessenc returned no usable pair: {}", truncate(&output)))?;
+    write_secret(&saved, &format!("{}\n{}\n", pair.decryption, pair.encryption), 0o600)
+        .map_err(|err| format!("could not write {}: {err}", saved.display()))?;
+    Ok(pair)
 }
 
 /// Lets XRay reach this server's resolver relay
@@ -8056,6 +8809,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn quantum_safe_vless_follows_the_setting_and_keeps_the_devices() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp("xray-post-quantum");
+        let pair = "\"decryption\": \"mlkem768x25519plus.native.600s.SERVER\"\n\"encryption\": \"mlkem768x25519plus.native.0rtt.CLIENT\"";
+        let script = write_stub(&dir, "docker", &format!("#!/bin/sh\ncase \"$4\" in\n  vlessenc) cat <<'EOF'\nAuthentication: X25519, not Post-Quantum\n{pair}\nEOF\n  ;;\nesac\n"));
+        std::env::set_var("GRYONIXNEXUSD_INSTALL_DOCKER_BIN", &script);
+
+        let mut input = Input { xray_reality_path: dir.join("xray").display().to_string(), ..Input::default() };
+        let config_path = PathBuf::from(xray::config_path(&input));
+        let link_path = PathBuf::from(xray::link_path(&input));
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        std::fs::write(&config_path, xray::config_json(&input, uuid, "PRIVATE", "abcd1234")).unwrap();
+        std::fs::write(&link_path, xray::client_link(&input, uuid, "PUBLIC", "abcd1234")).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        let sink = EventSink { tx, codec: Codec::Proto, service_id: "vpn".to_string(), journal: None, sequence: AtomicU64::new(0) };
+        let xray_dir = PathBuf::from(xray::dir(&input));
+        let apply = |input: &Input| {
+            let (xray_dir, config_path, link_path, sink) = (xray_dir.clone(), config_path.clone(), link_path.clone(), &sink);
+            let input = input.clone();
+            async move { apply_post_quantum(&input, &xray_dir, &config_path, &link_path, sink).await }
+        };
+
+        assert_eq!(apply(&input).await, Ok(false), "no setting, nothing changes");
+        input.xray_reality_post_quantum = "true".into();
+        assert_eq!(apply(&input).await, Ok(true));
+        let config = std::fs::read_to_string(&config_path).unwrap();
+        assert_eq!(xray::config_decryption(&config).as_deref(), Some("mlkem768x25519plus.native.600s.SERVER"));
+        assert!(config.contains(uuid) && config.contains("PRIVATE"), "devices and keys stay");
+        let link = std::fs::read_to_string(&link_path).unwrap();
+        assert!(link.contains("?encryption=mlkem768x25519plus.native.0rtt.CLIENT&flow=xtls-rprx-vision"), "{link}");
+        assert!(link.contains("pbk=PUBLIC") && link.contains(uuid));
+        assert_eq!(apply(&input).await, Ok(false), "already on");
+
+        std::env::set_var("GRYONIXNEXUSD_INSTALL_DOCKER_BIN", dir.join("missing"));
+        input.xray_reality_post_quantum = "false".into();
+        assert_eq!(apply(&input).await, Ok(true));
+        assert_eq!(xray::config_decryption(&std::fs::read_to_string(&config_path).unwrap()).as_deref(), Some("none"));
+        assert!(std::fs::read_to_string(&link_path).unwrap().contains("?encryption=none&"));
+        input.xray_reality_post_quantum = "true".into();
+        assert_eq!(apply(&input).await, Ok(true), "the saved pair is reused without docker");
+        assert_eq!(
+            xray::config_decryption(&std::fs::read_to_string(&config_path).unwrap()).as_deref(),
+            Some("mlkem768x25519plus.native.600s.SERVER")
+        );
+
+        std::env::remove_var("GRYONIXNEXUSD_INSTALL_DOCKER_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ─────────────────────────── id gate ───────────────────────────
 
     #[test]
@@ -8198,6 +9002,22 @@ mod tests {
         assert_eq!(code, "failed_precondition");
         assert!(message.contains("51820/udp"), "{message}");
         assert!(message.contains("address already in use"), "{message}");
+    }
+
+    #[test]
+    fn a_taken_container_name_carries_the_name_and_a_stable_reason() {
+        let taken = Rejection::ContainerNameTaken("shairport-sync".to_string());
+        assert_eq!(taken.reason(), ("install.container_name_taken", vec!["shairport-sync".to_string()]));
+        let (status, code, message) = taken.parts();
+        assert_eq!((status, code), (StatusCode::UNPROCESSABLE_ENTITY, "failed_precondition"));
+        assert!(message.contains("'shairport-sync'") && message.contains("Remove that container"), "{message}");
+    }
+
+    #[test]
+    fn a_name_held_by_another_project_names_both() {
+        let held = Rejection::ContainerNameInProject { container: "db".into(), project: "stack".into() };
+        assert_eq!(held.reason(), ("install.container_name_in_project", vec!["db".to_string(), "stack".to_string()]));
+        assert!(held.message().contains("'stack'"));
     }
 
     #[test]
@@ -8468,7 +9288,7 @@ mod tests {
     }
 
     const SENT: &[&str] = &[
-        "mailcow_path", "mailu_path", "mailu_subnet", "docker_mailserver_path",
+        "mailcow_path", "mailu_path", "mailu_subnet", "docker_mailserver_path", "stalwart_path",
         "vaultwarden_hostname", "vaultwarden_container", "vaultwarden_data_path",
         "vaultwarden_allow_signups",
         "psono_hostname", "psono_path", "passbolt_hostname", "passbolt_path",
@@ -8478,7 +9298,7 @@ mod tests {
         "home_assistant_hostname", "home_assistant_path", "machine_at_home",
         "home_assistant_usb_device", "mosquitto_path",
         "shairport_path", "shairport_mode", "shairport_name", "shairport_output",
-        "shairport_options", "zigbee2mqtt_path", "zigbee2mqtt_hostname", "uxplay_name", "speaker_name", "odio_path", "odio_hostname",
+        "shairport_options", "zigbee2mqtt_path", "zigbee2mqtt_hostname", "uxplay_name", "speaker_name", "spotify_output", "spotify_mixer", "power_options", "odio_path", "odio_hostname",
         "minecraft_java_path", "minecraft_java_version", "minecraft_java_flavour",
         "minecraft_java_memory_mb", "minecraft_java_port", "minecraft_java_accepts_eula",
         "minecraft_java_whitelist", "minecraft_java_operators", "minecraft_java_mods",
@@ -8504,6 +9324,7 @@ mod tests {
         "amnezia_wg_path", "amnezia_wg_port",
         "shadowsocks_path", "shadowsocks_port",
         "xray_reality_path", "xray_reality_port", "xray_reality_sni", "xray_reality_new_key",
+        "xray_reality_post_quantum",
         "openvpn_path", "openvpn_port",
         "crowdsec_enabled",
         "vpn_protocols",
@@ -9568,6 +10389,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_invitations_flag_follows_the_apps_setting() {
+        let dir = tmp("vw-invitations");
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{\"signups_allowed\":true,\"invitations_allowed\":true}").unwrap();
+        let mut input = vw_input();
+        input.app_settings.insert("vaultwarden_invitations_allowed".to_string(), "false".to_string());
+
+        assert_eq!(sync_vaultwarden_config(&path, &input), Ok(true));
+        let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["invitations_allowed"], serde_json::Value::Bool(false));
+    }
+
+    #[test]
+    fn an_absent_invitations_flag_is_not_added() {
+        let dir = tmp("vw-no-invitations");
+        let path = dir.join("config.json");
+        let original = "{\"signups_allowed\":true}";
+        std::fs::write(&path, original).unwrap();
+        let mut input = vw_input();
+        input.app_settings.insert("vaultwarden_invitations_allowed".to_string(), "false".to_string());
+        assert_eq!(sync_vaultwarden_config(&path, &input), Ok(false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
     fn a_stored_domain_from_an_older_install_is_rewritten() {
         let dir = tmp("vw-domain");
         let path = dir.join("config.json");
@@ -9654,6 +10500,17 @@ mod tests {
         );
         assert_eq!(occ_deletions(&input), vec!["overwritehost", "overwriteprotocol"]);
         assert_eq!(occ_deletions(&Input::default()), vec!["overwritehost"]);
+    }
+
+    #[test]
+    fn home_names_join_the_trusted_list_after_the_last_slot() {
+        let wanted = vec!["files.alpha.local".to_string()];
+        let array = r#"["localhost","files.example.com"]"#;
+        assert_eq!(missing_trusted(&wanted, array), vec![("2".to_string(), "files.alpha.local".to_string())]);
+        let gaps = r#"{"0":"localhost","4":"files.example.com"}"#;
+        assert_eq!(missing_trusted(&wanted, gaps), vec![("5".to_string(), "files.alpha.local".to_string())]);
+        assert!(missing_trusted(&wanted, r#"["files.alpha.local"]"#).is_empty());
+        assert!(missing_trusted(&wanted, r#"["*"]"#).is_empty());
     }
 
     #[test]

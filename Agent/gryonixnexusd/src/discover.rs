@@ -22,6 +22,20 @@ async fn compose_projects() -> Result<Vec<ComposeProject>> {
     parse_compose_ls(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Running projects this agent knows, with their compose files
+pub async fn running_known_projects() -> Result<Vec<(String, Vec<String>)>> {
+    Ok(compose_projects()
+        .await?
+        .into_iter()
+        .filter(|project| project.status.contains("running"))
+        .filter(|project| catalog_id_of_project(&project.name, &project.config_files).is_some())
+        .map(|project| {
+            let files = project.config_files.split(',').map(str::trim).filter(|f| !f.is_empty()).map(String::from).collect();
+            (project.name, files)
+        })
+        .collect())
+}
+
 pub async fn containers_of_service(service_id: &str) -> Result<Vec<String>> {
     if let Some(native) = crate::native::find(service_id) {
         return Ok(native.containers().await.into_iter().map(|c| c.name).collect());
@@ -208,6 +222,7 @@ const CATALOG: &[(&str, &str, &str)] = &[
     ("mailcowdockerized", "mailcow", "Mailcow"),
     ("mailu", "mailu", "Mailu"),
     ("dockermailserver", "docker-mailserver", "Docker Mailserver"),
+    ("stalwart", "stalwart", "Stalwart"),
     ("vaultwarden", "vaultwarden", "Vaultwarden"),
     ("nextcloud", "nextcloud", "Nextcloud"),
     ("immich", "immich", "Immich"),
@@ -265,6 +280,15 @@ fn catalog_id(project: &ComposeProject) -> Option<(&'static str, &'static str)> 
     None
 }
 
+/// The service whose DoH bridge this project is
+fn doh_bridge_owner(name: &str) -> Option<(&'static str, &'static str)> {
+    let service = name.strip_suffix("-doh")?;
+    CATALOG
+        .iter()
+        .find(|(_, id, _)| *id == service)
+        .map(|(_, id, display)| (*id, *display))
+}
+
 pub(crate) fn catalog_id_of_project(
     name: &str,
     config_files: &str,
@@ -274,6 +298,7 @@ pub(crate) fn catalog_id_of_project(
         status: String::new(),
         config_files: config_files.to_string(),
     })
+    .or_else(|| doh_bridge_owner(name))
 }
 
 pub fn known_service(service_id: &str) -> Option<&'static str> {
@@ -406,6 +431,19 @@ fn version_of(id: &str, containers: &[pb::Container]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_doh_bridge_belongs_to_its_dns_service() {
+        assert_eq!(catalog_id_of_project("adguard-home-doh", ""), Some(("adguard-home", "AdGuard Home")));
+        assert_eq!(catalog_id_of_project("pihole-doh", ""), Some(("pihole", "Pi-hole")));
+        assert_eq!(catalog_id_of_project("stranger-doh", ""), None);
+        let bridge = ComposeProject {
+            name: "adguard-home-doh".to_string(),
+            status: String::new(),
+            config_files: String::new(),
+        };
+        assert_eq!(catalog_id(&bridge), None);
+    }
+
     use super::*;
 
     const SAMPLE: &str = r#"[

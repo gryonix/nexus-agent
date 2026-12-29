@@ -211,7 +211,9 @@ where
         if service_id == "vpn" {
             let _ = crate::install::vpn::port_share::clear().await;
         }
-        forget_in_schedules(&scheduled_ids(service_id, args.first().copied()));
+        let gone = scheduled_ids(service_id, args.first().copied());
+        forget_in_schedules(&gone);
+        crate::install::host::backup_ctl_store::forget(&gone);
     }
 
     let mut failure = outcome.err();

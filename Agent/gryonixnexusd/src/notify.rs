@@ -75,6 +75,8 @@ pub struct Config {
     pub ssh_checked_at: i64,
     pub language: String,
     pub server_id: String,
+    /// Seals widget summaries so the relay cannot read them
+    pub widget_key: String,
     pub seed: String,
     pub registered_at: String,
     pub devices: Vec<Device>,
@@ -108,6 +110,7 @@ impl Default for Config {
             ssh_checked_at: 0,
             language: "en".into(),
             server_id: String::new(),
+            widget_key: String::new(),
             seed: String::new(),
             registered_at: String::new(),
             devices: Vec::new(),
@@ -124,6 +127,10 @@ impl Config {
         pb::NotifyChannel::try_from(self.channel).unwrap_or(pb::NotifyChannel::Off)
     }
 
+    pub fn widget_key_bytes(&self) -> Option<[u8; 32]> {
+        unhex(&self.widget_key).try_into().ok()
+    }
+
     pub fn seed_bytes(&self) -> Option<[u8; 32]> {
         let bytes: Vec<u8> = (0..self.seed.len())
             .step_by(2)
@@ -136,6 +143,9 @@ impl Config {
     fn ensure_identity(&mut self) {
         if self.server_id.is_empty() {
             self.server_id = hex(&random::<16>());
+        }
+        if self.widget_key_bytes().is_none() {
+            self.widget_key = hex(&random::<32>());
         }
         if self.seed_bytes().is_none() {
             self.seed = hex(&random::<32>());
@@ -157,7 +167,7 @@ impl Config {
     }
 }
 
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
         let _ = std::io::Read::read_exact(&mut file, &mut bytes);
@@ -167,6 +177,10 @@ fn random<const N: usize>() -> [u8; N] {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).filter_map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
 
 /// Nanoseconds now, for unique file names
@@ -243,6 +257,7 @@ pub fn settings(config: &Config) -> pb::NotifySettings {
         custom_checks: config.custom_checks,
         quiet_keys: config.quiet_keys.clone(),
         registered: config.devices.iter().map(listed).collect(),
+        widget_key: config.widget_key.clone(),
     }
 }
 
@@ -571,7 +586,13 @@ fn apply(config: &mut Config, req: pb::SetNotifySettingsRequest) -> Result<(), &
 }
 
 pub async fn get(codec: Codec, store: Arc<Mutex<Store>>) -> Resp {
-    encode(codec, settings(&load(&store)))
+    let mut config = load(&store);
+    // Servers set up before widget sealing get their key here
+    if !config.server_id.is_empty() && config.widget_key_bytes().is_none() {
+        config.widget_key = hex(&random::<32>());
+        save_keeping_watch_state(&store, &mut config);
+    }
+    encode(codec, settings(&config))
 }
 
 pub async fn set(codec: Codec, store: Arc<Mutex<Store>>, req: pb::SetNotifySettingsRequest) -> Resp {

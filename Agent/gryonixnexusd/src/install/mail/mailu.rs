@@ -12,6 +12,8 @@ pub const CACHE_IMAGE: &str = "redis:8-alpine";
 pub const COMPOSE_PROJECT: &str = "mailu";
 /// Loopback port Caddy proxies to
 pub const WEB_UI_PORT: u16 = 8085;
+/// Where a trial install answers IMAPS, on this host only
+pub const STAGING_IMAP_PORT: u16 = 8995;
 pub const FRONT_SERVICE: &str = "front";
 pub const ADMIN_SERVICE: &str = "admin";
 pub const ADMIN_RUN_AS_USER: &str = "mailu";
@@ -56,17 +58,30 @@ pub fn hostname(input: &Input) -> String {
 
 /// A port of `MailuService.composeFile(_:).composeContents`
 pub fn compose_contents(input: &Input) -> String {
+    compose_with_ports(input, false)
+}
+
+pub fn staging_compose_contents(input: &Input) -> String {
+    compose_with_ports(input, true)
+}
+
+fn compose_with_ports(input: &Input, staging: bool) -> String {
     let path = &input.mailu_path;
     let resolver_addr = resolver_address(&input.mailu_subnet);
-    let mut lines = core_services(path, &resolver_addr);
+    let mut lines = core_services(path, &resolver_addr, staging);
     lines.extend(mail_services(path, &resolver_addr));
     lines.extend(network_lines(&input.mailu_subnet));
     lines.join("\n")
 }
 
 /// The cache, the front and the resolver
-fn core_services(path: &str, resolver_addr: &str) -> Vec<String> {
-    vec![
+fn core_services(path: &str, resolver_addr: &str, staging: bool) -> Vec<String> {
+    let mail_ports: Vec<String> = if staging {
+        vec![format!("      - \"127.0.0.1:{STAGING_IMAP_PORT}:993\"")]
+    } else {
+        ["25:25", "465:465", "993:993", "4190:4190"].iter().map(|port| format!("      - \"{port}\"")).collect()
+    };
+    let mut lines = vec![
         "services:".to_string(),
         "  redis:".to_string(),
         format!("    image: {CACHE_IMAGE}"),
@@ -92,10 +107,7 @@ fn core_services(path: &str, resolver_addr: &str) -> Vec<String> {
         "      # the public interface, because docker publishes through".to_string(),
         "      # its own DNAT, past the firewall.".to_string(),
         format!("      - \"127.0.0.1:{WEB_UI_PORT}:80\""),
-        "      - \"25:25\"".to_string(),
-        "      - \"465:465\"".to_string(),
-        "      - \"993:993\"".to_string(),
-        "      - \"4190:4190\"".to_string(),
+        MAIL_PORTS_HERE.to_string(),
         "    volumes:".to_string(),
         format!("      - {path}/certs:/certs"),
         format!("      - {path}/overrides/nginx:/overrides:ro"),
@@ -106,8 +118,15 @@ fn core_services(path: &str, resolver_addr: &str) -> Vec<String> {
         "    networks:".to_string(),
         "      default:".to_string(),
         format!("        ipv4_address: {resolver_addr}"),
-    ]
+    ];
+    if let Some(at) = lines.iter().position(|line| line == MAIL_PORTS_HERE) {
+        lines.splice(at..=at, mail_ports);
+    }
+    lines
 }
+
+/// Marks where the front's mail ports go
+const MAIL_PORTS_HERE: &str = "@@mail-ports@@";
 
 /// Admin, IMAP, SMTP, antispam and webmail
 fn mail_services(path: &str, resolver_addr: &str) -> Vec<String> {
@@ -334,6 +353,26 @@ pub fn domain_import_yaml(input: &Input) -> String {
     let entries: Vec<String> =
         mail_domains(input).iter().map(|d| format!("  - name: {d}\n    dkim_key: -generate-")).collect();
     format!("domain:\n{}\n", entries.join("\n"))
+}
+
+/// Where the front reads its certificate and key
+pub fn cert_pem_path(input: &Input) -> String {
+    format!("{}/certs/cert.pem", input.mailu_path)
+}
+
+pub fn key_pem_path(input: &Input) -> String {
+    format!("{}/certs/key.pem", input.mailu_path)
+}
+
+pub fn placeholder_cert_args(input: &Input) -> Vec<String> {
+    let host = hostname(input);
+    [
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj", &format!("/CN={host}"), "-addext",
+        &format!("subjectAltName=DNS:{host}"), "-keyout", &key_pem_path(input), "-out", &cert_pem_path(input),
+    ]
+    .iter()
+    .map(|word| word.to_string())
+    .collect()
 }
 
 pub fn cert_sync_script(input: &Input) -> String {
@@ -650,6 +689,19 @@ mod fixture_parity {
         input.additional_domains = vec!["example.org".to_string(), "example.net".to_string()];
         assert_written_files_parity(&input, "mirrored-en");
         assert_imperative_parity(&input, "mirrored-en");
+    }
+
+    #[test]
+    fn the_placeholder_certificate_lands_where_the_front_reads_it() {
+        let mut input = base("example.com");
+        input.mailu_path = "/srv/mailu".to_string();
+        let args = placeholder_cert_args(&input);
+        let after = |flag: &str| args.iter().position(|arg| arg == flag).and_then(|at| args.get(at + 1)).cloned();
+        assert_eq!(after("-keyout").as_deref(), Some("/srv/mailu/certs/key.pem"));
+        assert_eq!(after("-out").as_deref(), Some("/srv/mailu/certs/cert.pem"));
+        assert_eq!(after("-subj").as_deref(), Some("/CN=mail.example.com"));
+        assert_eq!(cert_pem_path(&input), "/srv/mailu/certs/cert.pem");
+        assert_eq!(key_pem_path(&input), "/srv/mailu/certs/key.pem");
     }
 
     #[test]
