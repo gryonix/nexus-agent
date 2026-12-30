@@ -456,7 +456,8 @@ name = "gryonixnexusd"
 # outside the VPN; the web pages stay behind it.
 # 26.12.12-6 — a mail copy out of mailcow is written plain, not encrypted and compressed.
 # 26.12.14-1 — mail moves between any two of the four mail engines; Stalwart can be the old one.
-version = "26.12.14-1"
+# 26.12.30 — a phone with a new push address takes the place of its old one.
+version = "26.12.30"
 edition = "2021"
 rust-version = "1.75"
 publish = false

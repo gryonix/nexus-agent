@@ -14,7 +14,7 @@ const KEY: &str = "notify";
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Device {
     pub platform: String,
     pub token: String,
@@ -622,8 +622,7 @@ pub async fn register_device(codec: Codec, store: Arc<Mutex<Store>>, req: pb::Re
     let added_at = config.devices.iter().find(|d| d.token == req.token).map_or_else(now, |d| d.added_at);
     let sounds = sound_choices(req.sounds);
     let device = Device { platform: req.platform, token: req.token, app_version: req.app_version, locale: req.locale, muted, proof, name, added_at, sounds };
-    config.devices.retain(|d| d.token != device.token);
-    config.devices.push(device.clone());
+    keep_device(&mut config.devices, device.clone());
     if config.channel() == pb::NotifyChannel::Relay && config.registered_at == config.relay_url {
         let path = format!("/v1/servers/{}/devices", config.server_id);
         let sent = relay_call_known(&mut config, "PUT", &path, &device.relay_body()).await;
@@ -631,6 +630,14 @@ pub async fn register_device(codec: Codec, store: Arc<Mutex<Store>>, req: pb::Re
     }
     save_keeping_watch_state(&store, &mut config);
     encode(codec, settings(&config))
+}
+
+/// Adds a phone in place of its old address
+fn keep_device(devices: &mut Vec<Device>, device: Device) {
+    devices.retain(|d| {
+        d.token != device.token && (d.proof.is_empty() || d.proof != device.proof || d.platform != device.platform)
+    });
+    devices.push(device);
 }
 
 /// Short lowercase names only, a dozen at most
@@ -786,6 +793,18 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&config.devices[0].relay_body()).unwrap();
         assert_eq!(body["token"], "t1");
         assert!(body.get("name").is_none() && body.get("added_at").is_none());
+    }
+
+    #[test]
+    fn a_new_address_replaces_the_phones_old_one() {
+        let phone = |platform: &str, token: &str, proof: &str| Device {
+            platform: platform.into(), token: token.into(), proof: proof.into(), ..Device::default()
+        };
+        let mut kept = vec![phone("apns", "old", "one"), phone("apns", "other", "two"), phone("fcm", "robot", "one"), phone("apns", "bare", "")];
+        keep_device(&mut kept, phone("apns", "new", "one"));
+        keep_device(&mut kept, phone("apns", "bare-2", ""));
+        let tokens: Vec<&str> = kept.iter().map(|d| d.token.as_str()).collect();
+        assert_eq!(tokens, ["other", "robot", "bare", "new", "bare-2"]);
     }
 
     #[test]
